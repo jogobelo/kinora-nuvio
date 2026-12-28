@@ -1,9 +1,9 @@
 // HTTP addon protocol. Account records are encrypted in the owner's KV namespace.
 function addonManifest(configured) {
-  return {id:'sk.kinora.fastshare.http', version:'0.4.1', name:'Kinora',
-    description:'FastShare pre Nuvio a Stremio. Nastavenie účtu cez web, bez párovania s mobilom.',
-    resources:[{name:'stream',types:['movie','series'],idPrefixes:['tt','tmdb:']}],
-    types:['movie','series'], catalogs:[],
+  return {id:'sk.kinora.fastshare.http', version:'0.5.0', name:'Kinora',
+    description:'Osobný katalóg filmov a seriálov. FastShare pre Stremio, Nuvio a Streamlet. Dostupnosť zdrojov sa overuje až pri výbere titulu.',
+    resources:[{name:'stream',types:['movie','series'],idPrefixes:['tt','tmdb:']},...(configured?[{name:'catalog',types:['movie','series']},{name:'meta',types:['movie','series'],idPrefixes:['tt']}]:[])],
+    types:['movie','series'], catalogs:configured?privateCatalogs():[],
     behaviorHints:{configurable:true,configurationRequired:!configured}};
 }
 async function readAccount(token, env, h) {
@@ -28,7 +28,7 @@ async function addonMetadata(id, type, account, fetcher) {
     const headers = {};
     if (/^[a-f0-9]{32}$/i.test(key)) u.searchParams.set('api_key',key);
     else headers.Authorization = 'Bearer ' + key;
-    const response = await fetcher(u.toString(),{headers,signal:AbortSignal.timeout(12000)});
+    const response = await fetcher(u.toString(),{headers,redirect:'error',signal:AbortSignal.timeout(12000)});
     if (!response.ok) throw Error('metadata');
     const data = await response.json();
     const match = (type === 'movie' ? data.movie_results : data.tv_results)?.[0];
@@ -36,9 +36,7 @@ async function addonMetadata(id, type, account, fetcher) {
     return String(match.id);
   }
   // Cinemeta fallback supports IMDb IDs without a personal TMDB key.
-  const response = await fetcher('https://v3-cinemeta.strem.io/meta/' + type + '/' + id + '.json',{signal:AbortSignal.timeout(12000)});
-  if (!response.ok) throw Error('metadata');
-  const meta = (await response.json()).meta;
+  const meta = (await cinemetaJson('meta/' + type + '/' + id + '.json',fetcher)).meta;
   if (!meta?.name) throw Error('metadata');
   return {id:1,title:meta.name,name:meta.name,original_title:meta.name,
     release_date:String(meta.releaseInfo || '').slice(0,4) + '-01-01',first_air_date:String(meta.releaseInfo || '').slice(0,4) + '-01-01'};
@@ -62,6 +60,22 @@ export async function handleAddon(request, env, fetcher, h) {
   }
   if (request.method === 'OPTIONS') return new Response(null,{status:204,headers:{'Access-Control-Allow-Origin':'*','Access-Control-Allow-Methods':'GET, HEAD, OPTIONS','Access-Control-Allow-Headers':'Content-Type','Cache-Control':'no-store'}});
   if (url.pathname === '/manifest.json' && ['GET','HEAD'].includes(request.method)) return h.json(addonManifest(false),200,request.method==='HEAD');
+  // Only private configurations expose shelves; the old public manifest
+  // stays a configuration entry point.
+  const catalogMatch=url.pathname.match(/^\/a\/([A-Za-z0-9_-]+)\/catalog\/(movie|series)\/(kinora-[a-z]+)(?:\/([^/]+))?\.json$/);
+  const metaMatch=url.pathname.match(/^\/a\/([A-Za-z0-9_-]+)\/meta\/(movie|series)\/(tt\d{1,12})\.json$/);
+  if(catalogMatch||metaMatch){
+    if(!['GET','HEAD'].includes(request.method))return h.json({error:'Nepovolená metóda.'},405);
+    const match=catalogMatch||metaMatch;
+    if(!await readAccount(match[1],env,h))return h.json({error:'Konfigurácia neexistuje.'},401,request.method==='HEAD');
+    if(catalogMatch){
+      try{catalogParams(match[2],match[3],match[4]||'');}catch{return h.json({error:'Neplatný filter katalógu.'},400,request.method==='HEAD');}
+    }
+    try{
+      const data=catalogMatch?await getPrivateCatalog(match[2],match[3],match[4]||'',fetcher):await getPrivateMeta(match[2],match[3],fetcher);
+      return h.json(data,200,request.method==='HEAD');
+    }catch{return h.json({error:'Metadata katalógu momentálne nie sú dostupné. Skús neskôr.',code:'CATALOG_LOOKUP'},502,request.method==='HEAD');}
+  }
   const match = url.pathname.match(/^\/a\/([A-Za-z0-9_-]+)\/(manifest\.json|configure|stream\/(movie|series)\/([^/]+)\.json)$/);
   if (url.pathname !== '/api/install' && !match) return null;
   if (url.pathname === '/api/install') {
@@ -73,7 +87,7 @@ export async function handleAddon(request, env, fetcher, h) {
     // Validate before persisting. A failed login must never produce an install URL.
     const verified = await h.login(body,env,fetcher);
     const account={kind:'http-account',username:body.username.trim(),password:body.password,
-      tmdb:verified.tmdb,language:verified.language,sort:verified.sort};
+      tmdb:verified.tmdb,language:verified.language,sort:verified.sort,autoSelect:body.autoSelect===true||body.autoSelect==='true',minimumQuality:['1080','4k'].includes(body.minimumQuality)?body.minimumQuality:'all'};
     const token= btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(24)))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
     // No expiration: installation remains valid until explicitly revoked/deleted.
     await h.kv(env).put('a:'+token,await h.seal(account,env));
@@ -96,15 +110,29 @@ export async function handleAddon(request, env, fetcher, h) {
       const target=new URL(raw);
       if(typeof meta==='object' && target.hostname==='api.themoviedb.org') return Response.json(meta);
       // Fixed provider destinations; never include upstream URLs in error responses.
-      const response=await fetcher(raw,{...options,signal:AbortSignal.timeout(12000)});
-      if (!response.ok && target.hostname==='fastshare.cz') {
+      let response;
+      let next=new URL(raw);
+      const signal=AbortSignal.timeout(12000);
+      for(let step=0;step<4;step++){
+        if(next.protocol!=='https:'||next.username||next.password||next.port||!['fastshare.cz','www.fastshare.cz','fastshare.cloud','www.fastshare.cloud','api.themoviedb.org'].includes(next.hostname))throw Error('provider host');
+        response=await fetcher(next.toString(),{...options,redirect:'manual',signal});
+        if(![301,302,303,307,308].includes(response.status))break;
+        const loc=response.headers.get('Location');
+        if(!loc||step===3)throw Error('provider redirect');
+        const to=new URL(loc,next);
+        if(next.hostname==='api.themoviedb.org'&&to.origin!==next.origin)throw Error('provider redirect');
+        if(next.hostname!=='api.themoviedb.org'&&!['fastshare.cz','www.fastshare.cz','fastshare.cloud','www.fastshare.cloud'].includes(to.hostname))throw Error('provider redirect');
+        next=to;
+      }
+      if (!response.ok && /^(?:www\.)?fastshare\.(cz|cloud)$/.test(target.hostname)) {
         upstreamFailure=response.status===403?'FS_HTTP_403':response.status===429?'FS_HTTP_429':'FS_HTTP';
       }
       return response;
     };
     const provider=createProvider({...account,tmdb:account.tmdb || 'cinemeta-fallback'},providerFetch);
     const found=await provider.getStreams(tmdbId,type,parsed[2],parsed[3]);
-    const streams=found.map(stream=>({name:stream.name,title:stream.title,url:stream.url,
+    const preferred=account.autoSelect===true?found.find(stream=>stream.autoEligible===true):null;
+    const streams=(preferred?[preferred]:found).map(stream=>({name:stream.name,title:stream.title,url:stream.url,
       behaviorHints:{notWebReady:true,proxyHeaders:{request:stream.headers},bingeGroup:'kinora-'+stream.language+'-'+stream.quality}}));
     return h.json({streams},200,request.method==='HEAD');
   } catch {

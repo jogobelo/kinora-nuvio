@@ -125,6 +125,7 @@ function metadata(id, type) {
 
 function matches(filename, meta, type, season, episode) {
   var text = normalized(filename);
+  if(/\b(sample|trailer|ukazka)\b/.test(text))return false;
   var titleMatch = meta.titles.some(function (name) {
     var title = normalized(name);
     return title && (' ' + text + ' ').indexOf(' ' + title + ' ') >= 0;
@@ -133,6 +134,7 @@ function matches(filename, meta, type, season, episode) {
   if (type === 'tv') {
     // Only return individual episodes with an explicit season/episode marker.
     var compact = String(filename).toLowerCase();
+    if(/s\d{1,2}[. _-]*e\d{1,3}(?:[. _-]*e\d|[. _]*-\s*e?\d)/i.test(filename))return false;
     var found = false;
     var re = /(?:^|[^a-z0-9])s(\d{1,2})[ ._-]*e(\d{1,3})(?!\d)|(?:^|[^a-z0-9])(\d{1,2})x(\d{1,3})(?!\d)/g;
     var m;
@@ -151,6 +153,7 @@ function matches(filename, meta, type, season, episode) {
 
 function language(filename, meta) {
   var text = ' ' + normalized(filename) + ' ';
+  meta.titles.forEach(function (title) { text=text.replace(' '+normalized(title)+' ',' '); });
   var langs = [];
   if (/\b(sk|svk|slovak|slovensky)\b/.test(text)) langs.push('SK');
   if (/\b(cz|cs|cze|czech|cesky)\b/.test(text)) langs.push('CZ');
@@ -204,6 +207,26 @@ function trustedVideoUrl(raw) {
   return /[\r\n|]/.test(raw) ? null : raw;
 }
 
+function autoEligible(filename, meta, type, season, episode, lang, preference) {
+  // File naming is a hint, not verified audio. Never auto-select samples,
+  // multi-episode releases, ambiguous film years, or unrecognized language.
+  if (/\b(sample|trailer|ukazka)\b/.test(normalized(filename))) return false;
+  if (languageRank(lang,preference)!==2) return false;
+  // Do not infer preferred audio from subtitle-only markers.
+  var tags=' '+normalized(filename)+' ';
+  meta.titles.forEach(function (title) { tags=tags.replace(' '+normalized(title)+' ',' '); });
+  if(/\b(titulky|tit|subs?|subtitles|srt)\b/.test(tags)&&!/\b(dabing|dab|audio|dual|dubbing)\b/.test(tags))return false;
+  if(type==='tv') {
+    if(/s\d{1,2}[. _-]*e\d{1,3}(?:[. _-]*e\d|[. _]*-\s*e?\d)/i.test(filename))return false;
+    return matches(filename,meta,type,season,episode);
+  }
+  if(!meta.year||!/^\d{4}$/.test(meta.year))return false;
+  var titleYears=meta.titles.map(normalized).join(' ').match(/\b(?:19|20)\d{2}\b/g)||[];
+  var found=normalized(filename).match(/\b(?:19|20)\d{2}\b/g)||[];
+  var relevant=found.filter(function(y){return titleYears.indexOf(y)<0;});
+  return relevant.length>0&&relevant.every(function(y){return y===meta.year;});
+}
+
 function getStreamsInner(tmdbId, mediaType, season, episode) {
   var type = mediaType === 'movie' ? 'movie' : (mediaType === 'tv' || mediaType === 'series' ? 'tv' : null);
   if (!type) return Promise.resolve([]);
@@ -237,12 +260,15 @@ function getStreamsInner(tmdbId, mediaType, season, episode) {
           var bytes = Number(file.data && file.data.value) || 0;
           var lang = language(name, meta);
           var qualityMatch = name.match(/\b(2160|1080|720|480)p\b/i);
-          var quality = qualityMatch ? qualityMatch[0] : (/^\d+p$/i.test(String(file.resolution)) ? file.resolution : '');
+          var quality = qualityMatch ? qualityMatch[0].toLowerCase() : (/^\d+p$/i.test(String(file.resolution)) ? String(file.resolution).toLowerCase() : (/\b(4k|uhd)\b/i.test(name)?'2160p':''));
+          var minimum=settings().minimumQuality||'all';
+          if(minimum==='1080'&&['1080p','2160p'].indexOf(quality)<0)return;
+          if(minimum==='4k'&&quality!=='2160p')return;
           found.push({bytes: bytes, language: lang, stream: {
             name: 'Kinora | FastShare',
             title: name + '\n' + [lang.replace(/\bEN\b/g, 'ENG').replace(/ORIGINAL/g, 'Original'), sizeLabel(bytes), quality].filter(Boolean).join(' | '),
             url: url, quality: quality, size: sizeLabel(bytes), language: lang,
-            provider: 'FastShare', type: 'direct', headers: {Cookie: 'FASTSHARE=' + hash}
+            provider: 'FastShare', type: 'direct', autoEligible: autoEligible(name,meta,type,season,episode,lang,settings().language||'CZ_SK'), headers: {Cookie: 'FASTSHARE=' + hash}
           }});
         });
       });
