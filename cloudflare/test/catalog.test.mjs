@@ -164,7 +164,10 @@ test('native Streamlet module uses one private configuration, catalogue, exact s
  ]});
  const manifest=await install();const native=manifest.replace('/a/','/n/').replace('manifest.json','module.json');
  const def=await(await worker.fetch(new Request(native),env)).json();assert.deepEqual(def.type,['catalogues','details','stream']);
- assert.ok(def.api.some(e=>e.type==='link'&&e.url==='/native-link/{id}.json'));
+ assert.equal(def.version,'1.0.1');
+ assert.deepEqual(def.api.filter(e=>e.type==='stream_search').map(e=>[e.name,e.mediaType,e.url]),[['search','movie','/stream/movie/{id}.json'],['search','series','/stream/series/{id}.json']]);
+ assert.ok(def.api.some(e=>e.type==='stream_search_external'&&e.name==='search_external'&&e.mediaType==='movie'));
+ assert.ok(def.api.some(e=>e.type==='link'&&e.name==='link'&&e.url==='/native-link/{id}.json'));
  assert.ok(!JSON.stringify(def).includes('fake-password'));assert.equal(def.auth,undefined);
  const shelf=await(await worker.fetch(new Request(def.baseUrl+'/native-catalog/movie/kinora-top?skip=0'),env)).json();
  assert.equal(shelf.metas[0].id,'tt1234567');

@@ -60,12 +60,12 @@ function streamletModule(origin,token){
     api.push({type:'search_'+plural,mediaType:kind,method:'GET',url:'/native-catalog/'+kind+'/kinora-search?search={what}&skip={page(0,50)}',response:{itemsKey:'metas',mapping:catalogMapping}});
     api.push({type:kind==='movie'?'movie_detail':'series_detail',mediaType:kind,method:'GET',url:'/meta/'+kind+'/{id}.json',response:{mapping:detailMapping}});
     const mapping={id:'id',name:'name',title:'title',size:'sizeBytes',info:'info'};
-    api.push({type:'stream_search',mediaType:kind,method:'GET',url:'/stream/'+kind+'/{id}.json',response:{itemsKey:'streams',mapping}});
-    if(kind==='movie')api.push({type:'stream_search_external',mediaType:kind,method:'GET',url:'/stream/movie/{imdbId}.json',response:{itemsKey:'streams',mapping}});
+    api.push({name:'search',type:'stream_search',mediaType:kind,method:'GET',url:'/stream/'+kind+'/{id}.json',response:{itemsKey:'streams',mapping}});
+    if(kind==='movie')api.push({name:'search_external',type:'stream_search_external',mediaType:kind,method:'GET',url:'/stream/movie/{imdbId}.json',response:{itemsKey:'streams',mapping}});
   }
   api.push({type:'series_episodes_detail',mediaType:'series',method:'GET',url:'/native-episodes/{seriesId}/{seasonNumber}.json',response:{itemsKey:'episodes',mapping:{id:'id',showId:'showId',seasonNumber:'season',episodeNumber:'episode',name:'title',overview:'overview',airDate:'released',stillPath:'thumbnail'}}});
-  api.push({type:'link',method:'GET',url:'/native-link/{id}.json',response:{mapping:{link:'link'}}});
-  return {id:'sk.kinora.native',name:'KINORA',description:'Kinora pre Streamlet. Jeden účet FastShare, slovenský a český katalóg, natívne prehrávacie odkazy.',author:'KINORA',version:'1.0.0',website:origin+'/configure',media:['movies','series'],type:['catalogues','details','stream'],responseFormat:'json',contentType:'video',baseUrl,api};
+  api.push({name:'link',type:'link',method:'GET',url:'/native-link/{id}.json',response:{mapping:{link:'link'}}});
+  return {id:'sk.kinora.native',name:'KINORA',description:'Kinora pre Streamlet. Jeden účet FastShare, slovenský a český katalóg, natívne prehrávacie odkazy.',author:'KINORA',version:'1.0.1',website:origin+'/configure',media:['movies','series'],type:['catalogues','details','stream'],responseFormat:'json',contentType:'video',baseUrl,api};
 }
 function validNativeLink(url,cookie){
   try{const u=new URL(url);return /^https:\/\//.test(url)&&url.length<4096&&!/[|\r\n]/.test(url)&&u.protocol==='https:'&&!u.username&&!u.password&&!u.port&&/^(?:[a-z0-9-]+\.)*fastshare\.(?:cz|cloud)$/i.test(u.hostname)&&/^FASTSHARE=[A-Za-z0-9._~-]{8,512}$/.test(cookie);}catch{return false;}
