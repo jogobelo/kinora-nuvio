@@ -13,6 +13,7 @@ form.addEventListener('submit',async event=>{
     const data=await response.json();
     if(!response.ok || !data.manifest) throw new Error(data.error || 'Nepodarilo sa pripraviť doplnok.');
     document.getElementById('manifest').value=data.manifest;
+    document.getElementById('streamlet-manifest').value=data.streamletManifest||'';
     document.getElementById('install').href=data.manifest.replace(/^https:\/\//,'stremio://');
     document.getElementById('install-nuvio').href=data.manifest.replace(/^https:\/\//,'nuvio://');
     document.getElementById('result').hidden=false;
@@ -28,6 +29,11 @@ document.getElementById('copy').addEventListener('click',async()=>{
   catch {field.focus();field.select();status.textContent='Skopíruj označenú URL.';}
 });
 
+document.getElementById('copy-streamlet').addEventListener('click',async()=>{
+  const field=document.getElementById('streamlet-manifest');
+  try {await navigator.clipboard.writeText(field.value);status.textContent='URL pre Streamlet skopírovaná.';}
+  catch {field.focus();field.select();status.textContent='Skopíruj označenú URL.';}
+});
 // Check hosting reachability before asking the user to retry account credentials.
 fetch('/connectivity').then(r=>r.json()).then(data=>{
   if(data.ready === false && data.checks?.length && data.checks.every(check=>check.status===403)) {

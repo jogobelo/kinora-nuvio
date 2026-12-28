@@ -112,19 +112,70 @@ function metaPreview(row,type) {
   result.posterShape='poster';
   return result;
 }
-async function getPrivateCatalog(type,id,encoded,fetcher) {
+// Only the existing TMDB credential is used, only on the official API. Public
+// translations contain no FastShare credentials; bounded concurrent requests
+// and a shared deadline prevent localization from blocking a catalog indefinitely.
+const localizedMetadataCache=new Map();
+const labelLanguages=[['sk','SK'],['cs','CZ'],['en','US']];
+function preferredTranslation(rows,field,max){
+  for(const [language,country] of labelLanguages){
+    const candidates=rows.filter(x=>x?.iso_639_1===language&&x.data&&typeof x.data==='object');
+    candidates.sort((a,b)=>Number(b.iso_3166_1===country)-Number(a.iso_3166_1===country));
+    for(const row of candidates){const value=cleanText(row.data[field],max);if(value)return value;}
+  }
+  return '';
+}
+async function tmdbCatalogJson(path,params,credential,fetcher,signal){
+  const url=new URL('https://api.themoviedb.org/3/'+path);
+  for(const [k,v] of Object.entries(params))url.searchParams.set(k,v);
+  const headers={Accept:'application/json'};
+  if(/^[a-f0-9]{32}$/i.test(credential))url.searchParams.set('api_key',credential);
+  else headers.Authorization='Bearer '+credential;
+  const response=await fetcher(url.toString(),{headers,redirect:'error',signal});
+  if(!response.ok)throw Error('translation unavailable');
+  return response.json();
+}
+async function getLocalizedMetadata(meta,credential,fetcher,signal){
+  if(!credential||signal.aborted||!/^tt\d{1,12}$/.test(meta.id))return meta;
+  const key=meta.type+':'+meta.id;
+  let saved=localizedMetadataCache.get(key);
+  if(!saved||saved.expires<Date.now()){
+    const found=await tmdbCatalogJson('find/'+meta.id,{external_source:'imdb_id',language:'en-US'},credential,fetcher,signal);
+    const matches=meta.type==='movie'?found.movie_results:found.tv_results;
+    if(!Array.isArray(matches)||matches.length!==1||!Number.isInteger(matches[0]?.id))return meta;
+    const m=matches[0], media=meta.type==='movie'?'movie':'tv';
+    const translations=await tmdbCatalogJson(media+'/'+m.id+'/translations',{},credential,fetcher,signal);
+    if(!Array.isArray(translations.translations))return meta;
+    saved={values:{name:preferredTranslation(translations.translations,meta.type==='movie'?'title':'name',250)||cleanText(m.title||m.name,250),description:preferredTranslation(translations.translations,'overview',2500)||cleanText(m.overview,2500)},expires:Date.now()+6*3600000};
+    if(localizedMetadataCache.size>=2000)localizedMetadataCache.delete(localizedMetadataCache.keys().next().value);
+    localizedMetadataCache.set(key,saved);
+  }
+  return {...meta,...Object.fromEntries(Object.entries(saved.values).filter(([,v])=>v))};
+}
+async function localizeRows(rows,credential,fetcher){
+  if(!credential||!rows.length)return rows;
+  const signal=AbortSignal.timeout(9000), result=rows.slice();
+  let index=0;
+  await Promise.all(Array.from({length:Math.min(10,rows.length)},async()=>{
+    while(index<rows.length&&!signal.aborted){
+      const i=index++;try{result[i]=await getLocalizedMetadata(rows[i],credential,fetcher,signal);}catch{/* keep original */}
+    }
+  }));
+  return result;
+}
+async function getPrivateCatalog(type,id,encoded,fetcher,credential='') {
   const path=catalogParams(type,id,encoded);
   if(!path)return {metas:[]};
   const data=await cinemetaJson(path,fetcher);
   if(!Array.isArray(data.metas)||data.metas.length>250)throw Error('catalog format');
   // No media links, playback headers, provider account fields or user secrets.
-  return {metas:data.metas.map(row=>metaPreview(row,type)).filter(Boolean)};
+  return {metas:await localizeRows(data.metas.map(row=>metaPreview(row,type)).filter(Boolean),credential,fetcher)};
 }
-async function getPrivateMeta(type,id,fetcher) {
+async function getPrivateMeta(type,id,fetcher,credential='') {
   if(!/^tt\d{1,12}$/.test(id))throw Error('meta id');
   const value=await cinemetaJson('meta/'+type+'/'+id+'.json',fetcher);
   const row=value.meta;
-  const meta=metaPreview(row,type);
+  let meta=metaPreview(row,type);
   if(!meta||meta.id!==id)throw Error('metadata format');
   if(type==='series'&&Array.isArray(row.videos)){
     meta.videos=row.videos.slice(0,10000).filter(v=>v&&Number.isInteger(v.season)&&v.season>=0&&Number.isInteger(v.episode)&&v.episode>0&&v.id===id+':'+v.season+':'+v.episode).map(v=>{
@@ -134,5 +185,6 @@ async function getPrivateMeta(type,id,fetcher) {
       return entry;
     });
   }
+  if(credential)meta=(await localizeRows([meta],credential,fetcher))[0];
   return {meta};
 }

@@ -9,7 +9,7 @@ import {join} from 'node:path';
 const origin='https://kinora.example';
 const row=(type='movie',id='tt1234567')=>({type,id,name:'Testovací príbeh',releaseInfo:'2026',poster:'https://images.example/poster.jpg',background:'https://images.example/back.jpg',description:'Synthetic fixture',secret:'must-not-expose'});
 const episode={id:'tt1234567:1:2',season:1,episode:2,title:'Testovacia epizóda'};
-function fixture({auto=true,minimum='all',catalogFail=false,badRedirect=false,searchRows}={}){
+function fixture({auto=true,minimum='all',catalogFail=false,badRedirect=false,searchRows,tmdb='',translationFails=false}={}){
  const records=new Map(),calls=[];
  const env={KINORA_SECRET:Buffer.alloc(32,42).toString('base64url'),SESSIONS:{get:async k=>records.get(k),put:async(k,v)=>records.set(k,v)}};
  const fetcher=async(raw,opts={})=>{
@@ -27,6 +27,12 @@ function fixture({auto=true,minimum='all',catalogFail=false,badRedirect=false,se
      const type=u.pathname.includes('/series/')?'series':'movie';
      return Response.json({meta:{...row(type),videos:[episode,{...episode,id:'tt9999999:1:2'},{...episode,id:'tt1234567:1:3',episode:3,streams:[{url:'https://unrelated.example/private'}]}]}});
    }
+   if(u.hostname==='api.themoviedb.org'){
+     assert.equal(opts.headers.Authorization,'Bearer '+tmdb);assert.equal(opts.redirect,'error');
+     if(translationFails)return new Response('fail',{status:503});
+     if(u.pathname.startsWith('/3/find/'))return Response.json({movie_results:[{id:u.pathname.endsWith('9')?9:7,title:'English base',overview:'English plot'}],tv_results:[{id:7,name:'English series'}]});
+     return Response.json({translations:u.pathname.includes('/9/')?[{iso_639_1:'cs',iso_3166_1:'CZ',data:{title:'Český názov'}},{iso_639_1:'en',iso_3166_1:'US',data:{title:'English'}}]:[{iso_639_1:'en',iso_3166_1:'US',data:{title:'English'}},{iso_639_1:'sk',iso_3166_1:'SK',data:{title:'Slovenský názov',overview:'Slovenský opis'}},{iso_639_1:'cs',iso_3166_1:'CZ',data:{title:'Český názov'}}]});
+   }
    if(u.hostname==='fastshare.cz'&&u.searchParams.get('process')==='login')return Response.json({user:{hash:'synthetic_hash_12345'}});
    if(u.hostname==='fastshare.cz'&&u.searchParams.get('process')==='search')return Response.json({search:{file:searchRows||[
      {id:1,filename:'Testovaci.pribeh.2026.CZ.1080p.mkv',data:{value:2e9},download_url:'https://cdn.fastshare.cz/a.mkv'},
@@ -38,7 +44,7 @@ function fixture({auto=true,minimum='all',catalogFail=false,badRedirect=false,se
  };
  const worker=makeWorker(fetcher);
  async function install(){
-   const req=new Request(origin+'/api/install',{method:'POST',headers:{Origin:origin,'Content-Type':'application/json'},body:JSON.stringify({username:'fixture',password:'fake-password',autoSelect:auto,minimumQuality:minimum})});
+   const req=new Request(origin+'/api/install',{method:'POST',headers:{Origin:origin,'Content-Type':'application/json'},body:JSON.stringify({username:'fixture',password:'fake-password',tmdb,autoSelect:auto,minimumQuality:minimum})});
    const response=await worker.fetch(req,env);assert.equal(response.status,200);
    return (await response.json()).manifest;
  }
@@ -50,7 +56,7 @@ test('private manifest has 12 Slovak movie/series shelves, public manifest remai
  assert.equal(publicManifest.catalogs.length,0);
  const manifest=await install();
  const data=await (await worker.fetch(new Request(manifest),env)).json();
- assert.equal(data.catalogs.length,12);assert.equal(data.version,'0.5.0');
+ assert.equal(data.catalogs.length,12);assert.equal(data.version,'0.5.1');
  assert.equal(data.catalogs.filter(c=>c.type==='series').length,6);
  assert.ok(data.catalogs.find(c=>c.id==='kinora-search').extra.find(e=>e.name==='search').isRequired);
  assert.ok(data.resources.some(r=>r.name==='meta'));
@@ -127,4 +133,25 @@ test('portable HTTP server entrypoint uses configured canonical manifest and rea
    const actual=await fetch(url+privatePath.replace('manifest.json','catalog/movie/kinora-top.json'));
    assert.equal(actual.status,200);assert.equal((await actual.json()).metas.length,2);
  }finally{await new Promise(r=>srv.close(r));await rm(dir,{recursive:true,force:true});}
+});
+
+test('private catalog localizes SK then CZ, keeps IMDb IDs and detail, never exposes credential',async()=>{
+ const {worker,env,install}=fixture({tmdb:'translation-fixture'});
+ const manifest=await install();
+ const data=await (await worker.fetch(new Request(manifest.replace('manifest.json','catalog/movie/kinora-top.json')),env)).json();
+ assert.deepEqual(data.metas.map(m=>[m.id,m.name]),[['tt1234567','Slovenský názov'],['tt1234569','Český názov']]);
+ assert.equal(data.metas[0].description,'Slovenský opis');assert.ok(!JSON.stringify(data).includes('translation-fixture'));
+ const detail=await (await worker.fetch(new Request(manifest.replace('manifest.json','meta/movie/tt1234567.json')),env)).json();
+ assert.equal(detail.meta.name,'Slovenský názov');
+});
+
+test('Streamlet opt-in retains manual list and prefers smaller files without changing normal response',async()=>{
+ const {worker,env,install}=fixture();const manifest=await install();
+ const suffix='stream/movie/tt1234567.json';
+ const standard=await(await worker.fetch(new Request(manifest.replace('manifest.json',suffix)),env)).json();
+ const special=await(await worker.fetch(new Request(manifest.replace('/a/','/s/').replace('manifest.json',suffix)),env)).json();
+ assert.equal(standard.streams.length,1);assert.equal(standard.streams[0].url,'https://cdn.fastshare.cz/a.mkv');
+ assert.ok(special.streams.length>1);assert.ok(special.streams[0].url.startsWith('https://cdn.fastshare.cz/a.mkv|Cookie=FASTSHARE%3D'));
+ assert.equal(special.streams[0].behaviorHints.proxyHeaders.request.Cookie,'FASTSHARE=synthetic_hash_12345');
+ assert.equal((await worker.fetch(new Request(manifest.replace('/a/','/s/')),env)).status,200);
 });

@@ -1,6 +1,6 @@
 // HTTP addon protocol. Account records are encrypted in the owner's KV namespace.
 function addonManifest(configured) {
-  return {id:'sk.kinora.fastshare.http', version:'0.5.0', name:'Kinora',
+  return {id:'sk.kinora.fastshare.http', version:'0.5.1', name:'Kinora',
     description:'Osobný katalóg filmov a seriálov. FastShare pre Stremio, Nuvio a Streamlet. Dostupnosť zdrojov sa overuje až pri výbere titulu.',
     resources:[{name:'stream',types:['movie','series'],idPrefixes:['tt','tmdb:']},...(configured?[{name:'catalog',types:['movie','series']},{name:'meta',types:['movie','series'],idPrefixes:['tt']}]:[])],
     types:['movie','series'], catalogs:configured?privateCatalogs():[],
@@ -43,6 +43,7 @@ async function addonMetadata(id, type, account, fetcher) {
 }
 export async function handleAddon(request, env, fetcher, h) {
   const url = new URL(request.url);
+  const streamlet=url.pathname.startsWith('/s/');
   if (url.pathname === '/connectivity' && request.method === 'GET') {
     const hosts = ['fastshare.cz','fastshare.cloud'];
     const checks = await Promise.all(hosts.map(async host => {
@@ -62,21 +63,23 @@ export async function handleAddon(request, env, fetcher, h) {
   if (url.pathname === '/manifest.json' && ['GET','HEAD'].includes(request.method)) return h.json(addonManifest(false),200,request.method==='HEAD');
   // Only private configurations expose shelves; the old public manifest
   // stays a configuration entry point.
-  const catalogMatch=url.pathname.match(/^\/a\/([A-Za-z0-9_-]+)\/catalog\/(movie|series)\/(kinora-[a-z]+)(?:\/([^/]+))?\.json$/);
-  const metaMatch=url.pathname.match(/^\/a\/([A-Za-z0-9_-]+)\/meta\/(movie|series)\/(tt\d{1,12})\.json$/);
+  const catalogMatch=url.pathname.match(/^\/(?:a|s)\/([A-Za-z0-9_-]+)\/catalog\/(movie|series)\/(kinora-[a-z]+)(?:\/([^/]+))?\.json$/);
+  const metaMatch=url.pathname.match(/^\/(?:a|s)\/([A-Za-z0-9_-]+)\/meta\/(movie|series)\/(tt\d{1,12})\.json$/);
   if(catalogMatch||metaMatch){
     if(!['GET','HEAD'].includes(request.method))return h.json({error:'Nepovolená metóda.'},405);
     const match=catalogMatch||metaMatch;
-    if(!await readAccount(match[1],env,h))return h.json({error:'Konfigurácia neexistuje.'},401,request.method==='HEAD');
+    const catalogAccount=await readAccount(match[1],env,h);
+    if(!catalogAccount)return h.json({error:'Konfigurácia neexistuje.'},401,request.method==='HEAD');
     if(catalogMatch){
       try{catalogParams(match[2],match[3],match[4]||'');}catch{return h.json({error:'Neplatný filter katalógu.'},400,request.method==='HEAD');}
     }
     try{
-      const data=catalogMatch?await getPrivateCatalog(match[2],match[3],match[4]||'',fetcher):await getPrivateMeta(match[2],match[3],fetcher);
+      const translationKey=catalogAccount.tmdb||env.TMDB_API_KEY||'';
+      const data=catalogMatch?await getPrivateCatalog(match[2],match[3],match[4]||'',fetcher,translationKey):await getPrivateMeta(match[2],match[3],fetcher,translationKey);
       return h.json(data,200,request.method==='HEAD');
     }catch{return h.json({error:'Metadata katalógu momentálne nie sú dostupné. Skús neskôr.',code:'CATALOG_LOOKUP'},502,request.method==='HEAD');}
   }
-  const match = url.pathname.match(/^\/a\/([A-Za-z0-9_-]+)\/(manifest\.json|configure|stream\/(movie|series)\/([^/]+)\.json)$/);
+  const match = url.pathname.match(/^\/(?:a|s)\/([A-Za-z0-9_-]+)\/(manifest\.json|configure|stream\/(movie|series)\/([^/]+)\.json)$/);
   if (url.pathname !== '/api/install' && !match) return null;
   if (url.pathname === '/api/install') {
     if (request.method !== 'POST') return h.json({error:'Nepovolená metóda.'},405);
@@ -91,7 +94,7 @@ export async function handleAddon(request, env, fetcher, h) {
     const token= btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(24)))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
     // No expiration: installation remains valid until explicitly revoked/deleted.
     await h.kv(env).put('a:'+token,await h.seal(account,env));
-    return h.json({manifest:url.origin+'/a/'+token+'/manifest.json'});
+    return h.json({manifest:url.origin+'/a/'+token+'/manifest.json',streamletManifest:url.origin+'/s/'+token+'/manifest.json'});
   }
   if (!['GET','HEAD'].includes(request.method)) return h.json({error:'Nepovolená metóda.'},405);
   if (match[2] === 'configure') return new Response(null,{status:302,headers:{Location:url.origin+'/configure','Referrer-Policy':'no-referrer','Cache-Control':'no-store'}});
@@ -129,10 +132,14 @@ export async function handleAddon(request, env, fetcher, h) {
       }
       return response;
     };
-    const provider=createProvider({...account,tmdb:account.tmdb || 'cinemeta-fallback'},providerFetch);
+    const provider=createProvider({...account,...(streamlet?{sort:'smallest',minimumQuality:'all'}:{}),tmdb:account.tmdb || 'cinemeta-fallback'},providerFetch);
     const found=await provider.getStreams(tmdbId,type,parsed[2],parsed[3]);
-    const preferred=account.autoSelect===true?found.find(stream=>stream.autoEligible===true):null;
-    const streams=(preferred?[preferred]:found).map(stream=>({name:stream.name,title:stream.title,url:stream.url,
+    const preferred=!streamlet&&account.autoSelect===true?found.find(stream=>stream.autoEligible===true):null;
+    const streams=(preferred?[preferred]:found).map(stream=>({name:stream.name,title:stream.title,
+      // Streamlet documents Kodi-style playback links. Only opt-in /s/ gets
+      // the cookie in the pipe-delimited header suffix; the ordinary Stremio
+      // protocol stays unchanged. No video proxy or access-control bypass.
+      url:streamlet?stream.url+'|Cookie='+encodeURIComponent(stream.headers.Cookie):stream.url,
       behaviorHints:{notWebReady:true,proxyHeaders:{request:stream.headers},bingeGroup:'kinora-'+stream.language+'-'+stream.quality}}));
     return h.json({streams},200,request.method==='HEAD');
   } catch {
