@@ -25,7 +25,7 @@ test('HTTP addon config, stable encrypted account, film/episode streams and requ
  const {worker,env,install,records}=setup();
  const publicManifest=await (await worker.fetch(new Request(origin+'/manifest.json'),env)).json();
  assert.equal(publicManifest.name,'Kinora');
- assert.equal(publicManifest.version,'0.5.1');
+ assert.equal(publicManifest.version,'0.5.2');
  assert.equal(publicManifest.behaviorHints.configurationRequired,true);
  const response=await install(); assert.equal(response.status,200);
  const {manifest,expires}=await response.json(); assert.equal(expires,undefined);

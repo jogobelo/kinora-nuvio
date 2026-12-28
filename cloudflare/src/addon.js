@@ -1,6 +1,6 @@
 // HTTP addon protocol. Account records are encrypted in the owner's KV namespace.
 function addonManifest(configured) {
-  return {id:'sk.kinora.fastshare.http', version:'0.5.1', name:'Kinora',
+  return {id:'sk.kinora.fastshare.http', version:'0.5.2', name:'Kinora',
     description:'Osobný katalóg filmov a seriálov. FastShare pre Stremio, Nuvio a Streamlet. Dostupnosť zdrojov sa overuje až pri výbere titulu.',
     resources:[{name:'stream',types:['movie','series'],idPrefixes:['tt','tmdb:']},...(configured?[{name:'catalog',types:['movie','series']},{name:'meta',types:['movie','series'],idPrefixes:['tt']}]:[])],
     types:['movie','series'], catalogs:configured?privateCatalogs():[],
@@ -41,9 +41,46 @@ async function addonMetadata(id, type, account, fetcher) {
   return {id:1,title:meta.name,name:meta.name,original_title:meta.name,
     release_date:String(meta.releaseInfo || '').slice(0,4) + '-01-01',first_air_date:String(meta.releaseInfo || '').slice(0,4) + '-01-01'};
 }
+// Streamlet native JSON module. The private configuration uses the same opaque
+// installation token; no second account login or password in the module file.
+function streamletModule(origin,token){
+  const baseUrl=origin+'/n/'+token;
+  const api=[];
+  const catalogMapping={id:'id',title:'name',poster:'poster',rating:'imdbRating',releaseDate:'releaseInfo',genres:'genres'};
+  const detailMapping={id:'meta.id',imdbId:'meta.id',title:'meta.name',overview:'meta.description',posterPath:'meta.poster',backdropPath:'meta.background',rating:'meta.imdbRating',runtime:'meta.runtime',releaseDate:'meta.releaseInfo',firstAirDate:'meta.releaseInfo',numberOfSeasons:'meta.numberOfSeasons',numberOfEpisodes:'meta.numberOfEpisodes',genres:'meta.genres'};
+  for(const kind of ['movie','series']){
+    const plural=kind==='movie'?'movies':'series';
+    const prefix=kind==='movie'?'Filmy':'Seriály';
+    for(const [section,label] of [['top','Populárne'],['rated','Najlepšie hodnotené'],['year','Aktuálny rok'],['family','Rodinné'],['animation','Animované']]){
+      api.push({name:prefix+' · '+label,type:'catalogue_'+plural,mediaType:kind,isHome:section==='top',method:'GET',url:'/native-catalog/'+kind+'/kinora-'+section+'?skip={page(0,50)}',response:{itemsKey:'metas',mapping:catalogMapping}});
+    }
+    for(const label of Object.keys(genresFor(kind))){
+      api.push({name:prefix+' · '+label,type:'catalogue_'+plural,mediaType:kind,method:'GET',url:'/native-catalog/'+kind+'/kinora-top?genre='+encodeURIComponent(label)+'&skip={page(0,50)}',response:{itemsKey:'metas',mapping:catalogMapping}});
+    }
+    api.push({type:'search_'+plural,mediaType:kind,method:'GET',url:'/native-catalog/'+kind+'/kinora-search?search={what}&skip={page(0,50)}',response:{itemsKey:'metas',mapping:catalogMapping}});
+    api.push({type:kind==='movie'?'movie_detail':'series_detail',mediaType:kind,method:'GET',url:'/meta/'+kind+'/{id}.json',response:{mapping:detailMapping}});
+    const mapping={id:'id',name:'name',title:'title',size:'sizeBytes',info:'info'};
+    api.push({type:'stream_search',mediaType:kind,method:'GET',url:'/stream/'+kind+'/{id}.json',response:{itemsKey:'streams',mapping}});
+    if(kind==='movie')api.push({type:'stream_search_external',mediaType:kind,method:'GET',url:'/stream/movie/{imdbId}.json',response:{itemsKey:'streams',mapping}});
+  }
+  api.push({type:'series_episodes_detail',mediaType:'series',method:'GET',url:'/native-episodes/{seriesId}/{seasonNumber}.json',response:{itemsKey:'episodes',mapping:{id:'id',showId:'showId',seasonNumber:'season',episodeNumber:'episode',name:'title',overview:'overview',airDate:'released',stillPath:'thumbnail'}}});
+  api.push({type:'link',method:'GET',url:'/native-link/{id}.json',response:{mapping:{link:'link'}}});
+  return {id:'sk.kinora.native',name:'KINORA',description:'Kinora pre Streamlet. Jeden účet FastShare, slovenský a český katalóg, natívne prehrávacie odkazy.',author:'KINORA',version:'1.0.0',website:origin+'/configure',media:['movies','series'],type:['catalogues','details','stream'],responseFormat:'json',contentType:'video',baseUrl,api};
+}
+function validNativeLink(url,cookie){
+  try{const u=new URL(url);return /^https:\/\//.test(url)&&url.length<4096&&!/[|\r\n]/.test(url)&&u.protocol==='https:'&&!u.username&&!u.password&&!u.port&&/^(?:[a-z0-9-]+\.)*fastshare\.(?:cz|cloud)$/i.test(u.hostname)&&/^FASTSHARE=[A-Za-z0-9._~-]{8,512}$/.test(cookie);}catch{return false;}
+}
+async function openNativeLink(handle,token,env,h){
+  const bytes=h.unb64(handle);
+  const plain=await crypto.subtle.decrypt({name:'AES-GCM',iv:bytes.slice(0,12),additionalData:new TextEncoder().encode('kinora-v1')},await h.key(env),bytes.slice(12));
+  const d=JSON.parse(new TextDecoder().decode(plain));
+  if(d.kind!=='native-stream'||d.account!==token||!Number.isFinite(d.exp)||d.exp<Date.now()/1000||!validNativeLink(d.url,d.cookie))throw Error('expired');
+  return d.url+'|Cookie='+encodeURIComponent(d.cookie);
+}
 export async function handleAddon(request, env, fetcher, h) {
   const url = new URL(request.url);
   const streamlet=url.pathname.startsWith('/s/');
+  const native=url.pathname.startsWith('/n/');
   if (url.pathname === '/connectivity' && request.method === 'GET') {
     const hosts = ['fastshare.cz','fastshare.cloud'];
     const checks = await Promise.all(hosts.map(async host => {
@@ -61,10 +98,27 @@ export async function handleAddon(request, env, fetcher, h) {
   }
   if (request.method === 'OPTIONS') return new Response(null,{status:204,headers:{'Access-Control-Allow-Origin':'*','Access-Control-Allow-Methods':'GET, HEAD, OPTIONS','Access-Control-Allow-Headers':'Content-Type','Cache-Control':'no-store'}});
   if (url.pathname === '/manifest.json' && ['GET','HEAD'].includes(request.method)) return h.json(addonManifest(false),200,request.method==='HEAD');
+  const nativeRoute=url.pathname.match(/^\/n\/([A-Za-z0-9_-]+)\/(module\.json|native-catalog\/(movie|series)\/(kinora-[a-z]+)|native-episodes\/(tt\d{1,12})\/(\d{1,4})\.json|native-link\/([A-Za-z0-9_-]+)\.json)$/);
+  if(nativeRoute){
+    if(!['GET','HEAD'].includes(request.method))return h.json({error:'Nepovolená metóda.'},405);
+    const token=nativeRoute[1], account=await readAccount(token,env,h);
+    if(!account)return h.json({error:'Konfigurácia neexistuje.'},401);
+    const head=request.method==='HEAD';
+    if(nativeRoute[2]==='module.json')return h.json(streamletModule(url.origin,token),200,head);
+    const credential=account.tmdb||env.TMDB_API_KEY||'';
+    try{
+      if(nativeRoute[3])return h.json(await getPrivateCatalog(nativeRoute[3],nativeRoute[4],url.searchParams.toString(),fetcher,credential),200,head);
+      if(nativeRoute[5]){
+        const {meta}=await getPrivateMeta('series',nativeRoute[5],fetcher,credential);
+        return h.json({episodes:(meta.videos||[]).filter(ep=>ep.season===Number(nativeRoute[6])).map(ep=>({...ep,showId:meta.id}))},200,head);
+      }
+      if(nativeRoute[7])return h.json({link:await openNativeLink(nativeRoute[7],token,env,h)},200,head);
+    }catch{return h.json({error:'Odkaz alebo údaje nie sú dostupné. Znovu otvor titul.'},502,head);}
+  }
   // Only private configurations expose shelves; the old public manifest
   // stays a configuration entry point.
-  const catalogMatch=url.pathname.match(/^\/(?:a|s)\/([A-Za-z0-9_-]+)\/catalog\/(movie|series)\/(kinora-[a-z]+)(?:\/([^/]+))?\.json$/);
-  const metaMatch=url.pathname.match(/^\/(?:a|s)\/([A-Za-z0-9_-]+)\/meta\/(movie|series)\/(tt\d{1,12})\.json$/);
+  const catalogMatch=url.pathname.match(/^\/(?:a|s|n)\/([A-Za-z0-9_-]+)\/catalog\/(movie|series)\/(kinora-[a-z]+)(?:\/([^/]+))?\.json$/);
+  const metaMatch=url.pathname.match(/^\/(?:a|s|n)\/([A-Za-z0-9_-]+)\/meta\/(movie|series)\/(tt\d{1,12})\.json$/);
   if(catalogMatch||metaMatch){
     if(!['GET','HEAD'].includes(request.method))return h.json({error:'Nepovolená metóda.'},405);
     const match=catalogMatch||metaMatch;
@@ -79,7 +133,7 @@ export async function handleAddon(request, env, fetcher, h) {
       return h.json(data,200,request.method==='HEAD');
     }catch{return h.json({error:'Metadata katalógu momentálne nie sú dostupné. Skús neskôr.',code:'CATALOG_LOOKUP'},502,request.method==='HEAD');}
   }
-  const match = url.pathname.match(/^\/(?:a|s)\/([A-Za-z0-9_-]+)\/(manifest\.json|configure|stream\/(movie|series)\/([^/]+)\.json)$/);
+  const match = url.pathname.match(/^\/(?:a|s|n)\/([A-Za-z0-9_-]+)\/(manifest\.json|configure|stream\/(movie|series)\/([^/]+)\.json)$/);
   if (url.pathname !== '/api/install' && !match) return null;
   if (url.pathname === '/api/install') {
     if (request.method !== 'POST') return h.json({error:'Nepovolená metóda.'},405);
@@ -94,7 +148,7 @@ export async function handleAddon(request, env, fetcher, h) {
     const token= btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(24)))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
     // No expiration: installation remains valid until explicitly revoked/deleted.
     await h.kv(env).put('a:'+token,await h.seal(account,env));
-    return h.json({manifest:url.origin+'/a/'+token+'/manifest.json',streamletManifest:url.origin+'/s/'+token+'/manifest.json'});
+    return h.json({manifest:url.origin+'/a/'+token+'/manifest.json',streamletManifest:url.origin+'/n/'+token+'/module.json'});
   }
   if (!['GET','HEAD'].includes(request.method)) return h.json({error:'Nepovolená metóda.'},405);
   if (match[2] === 'configure') return new Response(null,{status:302,headers:{Location:url.origin+'/configure','Referrer-Policy':'no-referrer','Cache-Control':'no-store'}});
@@ -132,9 +186,13 @@ export async function handleAddon(request, env, fetcher, h) {
       }
       return response;
     };
-    const provider=createProvider({...account,...(streamlet?{sort:'smallest',minimumQuality:'all'}:{}),tmdb:account.tmdb || 'cinemeta-fallback'},providerFetch);
+    const provider=createProvider({...account,...((streamlet||native)?{sort:'smallest',minimumQuality:'all'}:{}),tmdb:account.tmdb || 'cinemeta-fallback'},providerFetch);
     const found=await provider.getStreams(tmdbId,type,parsed[2],parsed[3]);
-    const preferred=!streamlet&&account.autoSelect===true?found.find(stream=>stream.autoEligible===true):null;
+    if(native){
+      const entries=await Promise.all(found.filter(x=>validNativeLink(x.url,x.headers?.Cookie)).map(async x=>({id:await h.seal({kind:'native-stream',account:match[1],url:x.url,cookie:x.headers.Cookie,exp:Math.floor(Date.now()/1000)+1800},env),name:x.title.split('\n')[0],title:x.title.split('\n')[0],sizeBytes:x.sizeBytes||0,info:x.title.split('\n').slice(1).join(' ')})));
+      return h.json({streams:entries},200,request.method==='HEAD');
+    }
+    const preferred=!native&&!streamlet&&account.autoSelect===true?found.find(stream=>stream.autoEligible===true):null;
     const streams=(preferred?[preferred]:found).map(stream=>({name:stream.name,title:stream.title,
       // Streamlet documents Kodi-style playback links. Only opt-in /s/ gets
       // the cookie in the pipe-delimited header suffix; the ordinary Stremio

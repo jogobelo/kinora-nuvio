@@ -267,7 +267,7 @@ function getStreamsInner(tmdbId, mediaType, season, episode) {
           found.push({bytes: bytes, language: lang, stream: {
             name: 'Kinora | FastShare',
             title: name + '\n' + [lang.replace(/\bEN\b/g, 'ENG').replace(/ORIGINAL/g, 'Original'), sizeLabel(bytes), quality].filter(Boolean).join(' | '),
-            url: url, quality: quality, size: sizeLabel(bytes), language: lang,
+            url: url, quality: quality, size: sizeLabel(bytes), sizeBytes: bytes, language: lang,
             provider: 'FastShare', type: 'direct', autoEligible: autoEligible(name,meta,type,season,episode,lang,settings().language||'CZ_SK'), headers: {Cookie: 'FASTSHARE=' + hash}
           }});
         });

@@ -56,7 +56,7 @@ test('private manifest has 12 Slovak movie/series shelves, public manifest remai
  assert.equal(publicManifest.catalogs.length,0);
  const manifest=await install();
  const data=await (await worker.fetch(new Request(manifest),env)).json();
- assert.equal(data.catalogs.length,12);assert.equal(data.version,'0.5.1');
+ assert.equal(data.catalogs.length,12);assert.equal(data.version,'0.5.2');
  assert.equal(data.catalogs.filter(c=>c.type==='series').length,6);
  assert.ok(data.catalogs.find(c=>c.id==='kinora-search').extra.find(e=>e.name==='search').isRequired);
  assert.ok(data.resources.some(r=>r.name==='meta'));
@@ -154,4 +154,30 @@ test('Streamlet opt-in retains manual list and prefers smaller files without cha
  assert.ok(special.streams.length>1);assert.ok(special.streams[0].url.startsWith('https://cdn.fastshare.cz/a.mkv|Cookie=FASTSHARE%3D'));
  assert.equal(special.streams[0].behaviorHints.proxyHeaders.request.Cookie,'FASTSHARE=synthetic_hash_12345');
  assert.equal((await worker.fetch(new Request(manifest.replace('/a/','/s/')),env)).status,200);
+});
+
+test('native Streamlet module uses one private configuration, catalogue, exact selection and sealed links',async()=>{
+ const {worker,env,install,calls}=fixture({searchRows:[
+   {id:11,filename:'Testovaci.pribeh.2026.CZ.1080p.mkv',data:{value:5e9},download_url:'https://cdn.fastshare.cz/big.mkv'},
+   {id:12,filename:'Testovaci.pribeh.2026.CZ.720p.mp4',data:{value:1e9},download_url:'https://cdn.fastshare.cz/small.mp4'},
+   {id:13,filename:'Testovaci.pribeh.2026.CZ.1080p.mp4',data:{value:9e8},download_url:'https://different.example/fake.mp4'}
+ ]});
+ const manifest=await install();const native=manifest.replace('/a/','/n/').replace('manifest.json','module.json');
+ const def=await(await worker.fetch(new Request(native),env)).json();assert.deepEqual(def.type,['catalogues','details','stream']);
+ assert.ok(def.api.some(e=>e.type==='link'&&e.url==='/native-link/{id}.json'));
+ assert.ok(!JSON.stringify(def).includes('fake-password'));assert.equal(def.auth,undefined);
+ const shelf=await(await worker.fetch(new Request(def.baseUrl+'/native-catalog/movie/kinora-top?skip=0'),env)).json();
+ assert.equal(shelf.metas[0].id,'tt1234567');
+ const result=await(await worker.fetch(new Request(def.baseUrl+'/stream/movie/tt1234567.json'),env)).json();
+ assert.equal(result.streams.length,2);assert.equal(result.streams[0].sizeBytes,1e9);
+ assert.ok(!JSON.stringify(result).includes('FASTSHARE=')&&!JSON.stringify(result).includes('cdn.fastshare.cz'));
+ const link=await(await worker.fetch(new Request(def.baseUrl+'/native-link/'+result.streams[0].id+'.json'),env)).json();
+ assert.equal(link.link,'https://cdn.fastshare.cz/small.mp4|Cookie=FASTSHARE%3Dsynthetic_hash_12345');
+ const other=(await install()).replace('/a/','/n/').replace('/manifest.json','');
+ assert.equal((await worker.fetch(new Request(other+'/native-link/'+result.streams[0].id+'.json'),env)).status,502);
+ assert.equal((await worker.fetch(new Request(def.baseUrl+'/native-link/forged.json'),env)).status,502);
+ const eps=await(await worker.fetch(new Request(def.baseUrl+'/native-episodes/tt1234567/1.json'),env)).json();
+ assert.deepEqual(eps.episodes.map(e=>e.id),['tt1234567:1:2','tt1234567:1:3']);
+ const normal=await(await worker.fetch(new Request(manifest.replace('manifest.json','stream/movie/tt1234567.json')),env)).json();
+ assert.equal(normal.streams[0].url,'https://cdn.fastshare.cz/big.mkv');
 });

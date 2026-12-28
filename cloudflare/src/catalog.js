@@ -185,6 +185,7 @@ async function getPrivateMeta(type,id,fetcher,credential='') {
       return entry;
     });
   }
+  if(type==='series'&&Array.isArray(meta.videos)){meta.numberOfSeasons=Math.max(0,...meta.videos.map(ep=>ep.season));meta.numberOfEpisodes=meta.videos.length;}
   if(credential)meta=(await localizeRows([meta],credential,fetcher))[0];
   return {meta};
 }
