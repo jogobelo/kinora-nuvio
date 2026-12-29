@@ -164,7 +164,8 @@ test('native Streamlet module uses one private configuration, catalogue, exact s
  ]});
  const manifest=await install();const native=manifest.replace('/a/','/n/').replace('manifest.json','module.json');
  const def=await(await worker.fetch(new Request(native),env)).json();assert.deepEqual(def.type,['catalogues','details','stream']);
- assert.equal(def.version,'1.0.3');
+ assert.equal(def.version,'1.0.4');
+ assert.match(def.description,/online aktualizácie/);
  // Streamlet updates custom modules via the private repository URL.
  assert.equal(def.repository,native);
  const refreshed=await worker.fetch(new Request(def.repository),env);
