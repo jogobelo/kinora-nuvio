@@ -164,7 +164,19 @@ test('native Streamlet module uses one private configuration, catalogue, exact s
  ]});
  const manifest=await install();const native=manifest.replace('/a/','/n/').replace('manifest.json','module.json');
  const def=await(await worker.fetch(new Request(native),env)).json();assert.deepEqual(def.type,['catalogues','details','stream']);
- assert.equal(def.version,'1.0.2');
+ assert.equal(def.version,'1.0.3');
+ // Streamlet updates custom modules via the private repository URL.
+ assert.equal(def.repository,native);
+ const refreshed=await worker.fetch(new Request(def.repository),env);
+ assert.equal(refreshed.status,200);assert.equal(refreshed.headers.get('Cache-Control'),'no-store, private');
+ assert.deepEqual(await refreshed.json(),def);
+ const alternate=(await install()).replace('/a/','/n/').replace('manifest.json','module.json');
+ const otherModule=await(await worker.fetch(new Request(alternate),env)).json();
+ assert.equal(otherModule.id,def.id);assert.equal(otherModule.repository,alternate);
+ assert.notEqual(otherModule.repository,def.repository);
+ assert.equal((await worker.fetch(new Request(def.repository.replace(/\/n\/[^/]+\//,'/n/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/')),env)).status,401);
+ const publicManifest=await(await worker.fetch(new Request(origin+'/manifest.json'),env)).json();
+ assert.equal(publicManifest.repository,undefined);assert.equal(publicManifest.version,'0.5.2');
  const shelves=def.api.filter(e=>e.type.startsWith('catalogue_'));
  assert.equal(shelves.length,new Set(shelves.map(e=>e.type)).size);
  assert.equal(shelves.length,new Set(shelves.map(e=>e.name)).size);
