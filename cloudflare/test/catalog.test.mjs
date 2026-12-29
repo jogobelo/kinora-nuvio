@@ -164,7 +164,16 @@ test('native Streamlet module uses one private configuration, catalogue, exact s
  ]});
  const manifest=await install();const native=manifest.replace('/a/','/n/').replace('manifest.json','module.json');
  const def=await(await worker.fetch(new Request(native),env)).json();assert.deepEqual(def.type,['catalogues','details','stream']);
- assert.equal(def.version,'1.0.1');
+ assert.equal(def.version,'1.0.2');
+ const shelves=def.api.filter(e=>e.type.startsWith('catalogue_'));
+ assert.equal(shelves.length,new Set(shelves.map(e=>e.type)).size);
+ assert.equal(shelves.length,new Set(shelves.map(e=>e.name)).size);
+ assert.deepEqual(shelves.filter(e=>e.isHome).map(e=>e.type),['catalogue_movies_top','catalogue_series_top']);
+ for(const [type,expected] of [['catalogue_movies_genre_western','/catalog/movie/top/genre=Western.json'],['catalogue_movies_genre_comedy','/catalog/movie/top/genre=Comedy.json'],['catalogue_series_genre_game_show','/catalog/series/top/genre=Game-Show.json'],['catalogue_movies_top','/catalog/movie/top.json']]){
+   const endpoint=shelves.find(e=>e.type===type);assert.ok(endpoint,type);
+   const response=await worker.fetch(new Request(def.baseUrl+endpoint.url.replace('{page(0,50)}','0')),env);
+   assert.equal(response.status,200);assert.equal(calls.at(-1).u.pathname,expected);
+ }
  assert.deepEqual(def.api.filter(e=>e.type==='stream_search').map(e=>[e.name,e.mediaType,e.url]),[['search','movie','/stream/movie/{id}.json'],['search','series','/stream/series/{id}.json']]);
  assert.ok(def.api.some(e=>e.type==='stream_search_external'&&e.name==='search_external'&&e.mediaType==='movie'));
  assert.ok(def.api.some(e=>e.type==='link'&&e.name==='link'&&e.url==='/native-link/{id}.json'));
