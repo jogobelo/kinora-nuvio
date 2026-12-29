@@ -44,6 +44,14 @@ function fixture({auto=true,minimum='all',catalogFail=false,badRedirect=false,se
        return Response.json({id,[dateField]:id===101?day(-4):day(-1),title:'English film',name:'English series',external_ids:{imdb_id:id===104?null:'tt'+(type==='movie'?1000000+id:2000000+id)},translations:{translations:[{iso_639_1:'sk',iso_3166_1:'SK',data:{title:'Slovenský film '+id,name:'Slovenský seriál '+id,overview:'Opis'}}]},poster_path:'/poster.jpg',genres:[{name:'Drama'}]});
      }
      if(/^\/3\/(movie|tv)\/7$/.test(u.pathname))return Response.json({id:7,title:'Synthetic film',name:'Synthetic series',release_date:'2026-01-01',first_air_date:'2026-01-01'});
+     if(u.pathname==='/3/tv/7/season/1'){
+       const lang=u.searchParams.get('language'),sk=lang==='sk-SK',cs=lang==='cs-CZ';
+       return Response.json({season_number:1,episodes:[
+         {episode_number:2,season_number:1,name:sk?'Slovenský diel':cs?'Český díl':'English title',overview:sk?'Slovenský opis':cs?'Český popis':'English overview'},
+         {episode_number:3,season_number:1,name:cs?'Český druhý díl':'English second title',overview:cs?'Český druhý popis':'English second overview'},
+         {episode_number:4,season_number:2,name:'Wrong season',overview:'Wrong season'}
+       ]});
+     }
      if(u.pathname==='/3/movie/77/external_ids')return Response.json({imdb_id:'tt1234567'});
      if(u.pathname==='/3/tv/777/external_ids')return Response.json({imdb_id:'tt1234567'});
      if(u.pathname==='/3/find/tt7777777')return Response.json({tv_episode_results:[{show_id:777,season_number:1,episode_number:2}]});
@@ -181,7 +189,7 @@ test('native Streamlet module uses one private configuration, catalogue, exact s
  ]});
  const manifest=await install();const native=manifest.replace('/a/','/n/').replace('manifest.json','module.json');
  const def=await(await worker.fetch(new Request(native),env)).json();assert.deepEqual(def.type,['catalogues','details','stream']);
- assert.equal(def.version,'1.0.8');
+ assert.equal(def.version,'1.0.9');
  assert.match(def.description,/online aktualizácie/);
  // Streamlet updates custom modules via the private repository URL.
  assert.equal(def.repository,native);
@@ -308,4 +316,28 @@ test('native Streamlet TV provides the series ID and episode numbers separately'
  assert.equal(r.status,200);assert.deepEqual(await r.json(),{streams:[]});
  assert.ok(calls.some(c=>c.u.hostname==='fastshare.cz'&&c.u.searchParams.get('process')==='search'&&c.u.searchParams.get('term').endsWith('S01E02')));
  assert.equal((await worker.fetch(new Request(base+'/stream/series/tt1234567.json'),env)).status,400);
+});
+
+test('native episode names and descriptions prefer SK, then CZ, then EN and cache the public season data',async()=>{
+ const {env,worker,install,calls}=fixture({tmdb:'episode-fixture'});
+ const base=(await install()).replace('/a/','/n/').replace('/manifest.json','');
+ // Client loads the series detail first, then its season.
+ const detail=await worker.fetch(new Request(base+'/meta/series/tt1234567.json'),env);
+ assert.equal(detail.status,200);
+ const start=calls.length;
+ const url=base+'/native-episodes/tt1234567/1.json';
+ const res=await worker.fetch(new Request(url),env);
+ assert.equal(res.status,200);const data=await res.json();
+ assert.deepEqual(data.episodes.map(e=>[e.id,e.name,e.overview]),[['tt1234567:1:2','Slovenský diel','Slovenský opis'],['tt1234567:1:3','Český druhý díl','Český druhý popis']]);
+ assert.equal(calls.slice(start).filter(c=>c.u.hostname==='v3-cinemeta.strem.io').length,0);
+ const repeated=await(await worker.fetch(new Request(url),env)).json();assert.deepEqual(repeated,data);
+ assert.equal(calls.slice(start).filter(c=>c.u.pathname==='/3/tv/7/season/1').length,3);
+});
+test('native episode list stays available when translations fail',async()=>{
+ const {env,worker,install}=fixture({tmdb:'episode-outage-fixture',translationFails:true});
+ const base=(await install()).replace('/a/','/n/').replace('/manifest.json','');
+ const r=await worker.fetch(new Request(base+'/native-episodes/tt1234567/1.json'),env);
+ assert.equal(r.status,200);const data=await r.json();
+ assert.deepEqual(data.episodes.map(e=>e.id),['tt1234567:1:2','tt1234567:1:3']);
+ assert.ok(data.episodes.every(e=>e.name==='Testovacia epizóda'));
 });

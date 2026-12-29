@@ -146,7 +146,7 @@ async function getLocalizedMetadata(meta,credential,fetcher,signal){
     const m=matches[0], media=meta.type==='movie'?'movie':'tv';
     const translations=await tmdbCatalogJson(media+'/'+m.id+'/translations',{},credential,fetcher,signal);
     if(!Array.isArray(translations.translations))return meta;
-    saved={values:{name:preferredTranslation(translations.translations,meta.type==='movie'?'title':'name',250)||cleanText(m.title||m.name,250),description:preferredTranslation(translations.translations,'overview',2500)||cleanText(m.overview,2500)},expires:Date.now()+6*3600000};
+    saved={tmdbId:m.id,values:{name:preferredTranslation(translations.translations,meta.type==='movie'?'title':'name',250)||cleanText(m.title||m.name,250),description:preferredTranslation(translations.translations,'overview',2500)||cleanText(m.overview,2500)},expires:Date.now()+6*3600000};
     if(localizedMetadataCache.size>=2000)localizedMetadataCache.delete(localizedMetadataCache.keys().next().value);
     localizedMetadataCache.set(key,saved);
   }
@@ -250,8 +250,61 @@ async function getPrivateCatalog(type,id,encoded,fetcher,credential='') {
   // No media links, playback headers, provider account fields or user secrets.
   return {metas:await localizeRows(data.metas.map(row=>metaPreview(row,type)).filter(Boolean),credential,fetcher)};
 }
+// Public, sanitized metadata only. Cache per runtime fetcher to avoid retrieving
+// the complete series again when the client immediately asks for its season.
+const seriesBaseByFetcher=new WeakMap(), seasonLabelsByFetcher=new WeakMap();
+function boundedMap(cache,fetcher){
+  let map=cache.get(fetcher);
+  if(!map){map=new Map();cache.set(fetcher,map);}
+  return map;
+}
+function cacheBounded(map,key,value,limit=250){if(map.size>=limit&&!map.has(key))map.delete(map.keys().next().value);map.set(key,value);}
+async function getSeasonLabels(id,season,credential,fetcher){
+  if(!credential)return new Map();
+  const map=boundedMap(seasonLabelsByFetcher,fetcher),key=id+':'+season;
+  const cached=map.get(key);
+  if(cached&&cached.expires>Date.now())return cached.labels;
+  const signal=AbortSignal.timeout(4500);
+  let tmdbId=localizedMetadataCache.get('series:'+id)?.tmdbId;
+  if(!Number.isInteger(tmdbId)){
+    const found=await tmdbCatalogJson('find/'+id,{external_source:'imdb_id',language:'en-US'},credential,fetcher,signal);
+    if(found.tv_results?.length!==1||!Number.isInteger(found.tv_results[0]?.id))return new Map();
+    tmdbId=found.tv_results[0].id;
+  }
+  const locales=['sk-SK','cs-CZ','en-US'];
+  const values=await Promise.all(locales.map(language=>tmdbCatalogJson('tv/'+tmdbId+'/season/'+season,{language},credential,fetcher,signal).catch(()=>null)));
+  const byLang=values.map(value=>new Map((value?.season_number===season&&Array.isArray(value.episodes)?value.episodes:[]).filter(ep=>Number.isInteger(ep.episode_number)&&ep.episode_number>0&&ep.season_number===season).map(ep=>[ep.episode_number,ep])));
+  const pick=(number,field,max)=>{
+    const text=byLang.map(lang=>cleanText(lang.get(number)?.[field],max));
+    const valid=t=>t&&(field!=='name'||!/^(?:episode|epizóda|epizoda)\s*#?\d+$/i.test(t));
+    // TMDB may return the English fallback even when SK is requested.
+    // Prefer a distinct localized value, then the original.
+    return text.slice(0,2).find(t=>valid(t)&&t!==text[2])||text.find(valid)||'';
+  };
+  const labels=new Map();
+  for(const number of new Set(byLang.flatMap(x=>[...x.keys()]))){
+    const title=pick(number,'name',250),overview=pick(number,'overview',1500);
+    if(title||overview)labels.set(number,{...(title?{title}:{}),...(overview?{overview}:{})});
+  }
+  if(labels.size&&values[0]&&values[1])cacheBounded(map,key,{labels,expires:Date.now()+15*60000});
+  return labels;
+}
+async function getNativeEpisodes(id,season,fetcher,credential=''){
+  // Request the canonical episode identities and translations concurrently.
+  const [{meta},labels]=await Promise.all([getPrivateMeta('series',id,fetcher),getSeasonLabels(id,season,credential,fetcher).catch(()=>new Map())]);
+  return (meta.videos||[]).filter(ep=>ep.season===season).map(ep=>{
+    const merged={...ep,...labels.get(ep.episode)};
+    return {...merged,showId:meta.id,show_id:meta.id,season_number:ep.season,episode_number:ep.episode,name:merged.title,air_date:ep.released,still_path:ep.thumbnail};
+  });
+}
 async function getPrivateMeta(type,id,fetcher,credential='') {
   if(!/^tt\d{1,12}$/.test(id))throw Error('meta id');
+  const cache=type==='series'?boundedMap(seriesBaseByFetcher,fetcher):null;
+  const cached=cache?.get(id);
+  if(cached&&cached.expires>Date.now()){
+    const meta=credential?(await localizeRows([cached.meta],credential,fetcher))[0]:cached.meta;
+    return {meta};
+  }
   const value=await cinemetaJson('meta/'+type+'/'+id+'.json',fetcher);
   const row=value.meta;
   let meta=metaPreview(row,type);
@@ -265,6 +318,7 @@ async function getPrivateMeta(type,id,fetcher,credential='') {
     });
   }
   if(type==='series'&&Array.isArray(meta.videos)){meta.numberOfSeasons=Math.max(0,...meta.videos.map(ep=>ep.season));meta.numberOfEpisodes=meta.videos.length;}
+  if(cache)cacheBounded(cache,id,{meta,expires:Date.now()+5*60000});
   if(credential)meta=(await localizeRows([meta],credential,fetcher))[0];
   return {meta};
 }
