@@ -30,7 +30,7 @@ function fixture({auto=true,minimum='all',catalogFail=false,badRedirect=false,se
      return Response.json({meta:{...row(type),videos:[episode,{...episode,id:'tt9999999:1:2'},{...episode,id:'tt1234567:1:3',episode:3,streams:[{url:'https://unrelated.example/private'}]}]}});
    }
    if(u.hostname==='api.themoviedb.org'){
-     assert.equal(opts.headers.Authorization,'Bearer '+tmdb);assert.equal(opts.redirect,'error');
+     assert.equal(opts.headers.Authorization,'Bearer '+tmdb);assert.equal(opts.redirect,/^\/3\/(movie|tv)\/7$/.test(u.pathname)&&!u.searchParams.has('append_to_response')?'manual':'error');
      if(translationFails)return new Response('fail',{status:503});
      if(recentFixture&&u.pathname.startsWith('/3/discover/')){
        const type=u.pathname.endsWith('/movie')?'movie':'tv',dateField=type==='movie'?'release_date':'first_air_date';
@@ -43,6 +43,10 @@ function fixture({auto=true,minimum='all',catalogFail=false,badRedirect=false,se
        assert.notEqual(id,103);const dateField=type==='movie'?'release_date':'first_air_date';
        return Response.json({id,[dateField]:id===101?day(-4):day(-1),title:'English film',name:'English series',external_ids:{imdb_id:id===104?null:'tt'+(type==='movie'?1000000+id:2000000+id)},translations:{translations:[{iso_639_1:'sk',iso_3166_1:'SK',data:{title:'Slovenský film '+id,name:'Slovenský seriál '+id,overview:'Opis'}}]},poster_path:'/poster.jpg',genres:[{name:'Drama'}]});
      }
+     if(/^\/3\/(movie|tv)\/7$/.test(u.pathname))return Response.json({id:7,title:'Synthetic film',name:'Synthetic series',release_date:'2026-01-01',first_air_date:'2026-01-01'});
+     if(u.pathname==='/3/movie/77/external_ids')return Response.json({imdb_id:'tt1234567'});
+     if(u.pathname==='/3/tv/777/external_ids')return Response.json({imdb_id:'tt1234567'});
+     if(u.pathname==='/3/find/tt7777777')return Response.json({tv_episode_results:[{show_id:777,season_number:1,episode_number:2}]});
      if(u.pathname.startsWith('/3/find/'))return Response.json({movie_results:[{id:u.pathname.endsWith('9')?9:7,title:'English base',overview:'English plot'}],tv_results:[{id:7,name:'English series'}]});
      return Response.json({translations:u.pathname.includes('/9/')?[{iso_639_1:'cs',iso_3166_1:'CZ',data:{title:'Český názov'}},{iso_639_1:'en',iso_3166_1:'US',data:{title:'English'}}]:[{iso_639_1:'en',iso_3166_1:'US',data:{title:'English'}},{iso_639_1:'sk',iso_3166_1:'SK',data:{title:'Slovenský názov',overview:'Slovenský opis'}},{iso_639_1:'cs',iso_3166_1:'CZ',data:{title:'Český názov'}}]});
    }
@@ -177,7 +181,7 @@ test('native Streamlet module uses one private configuration, catalogue, exact s
  ]});
  const manifest=await install();const native=manifest.replace('/a/','/n/').replace('manifest.json','module.json');
  const def=await(await worker.fetch(new Request(native),env)).json();assert.deepEqual(def.type,['catalogues','details','stream']);
- assert.equal(def.version,'1.0.6');
+ assert.equal(def.version,'1.0.7');
  assert.match(def.description,/online aktualizácie/);
  // Streamlet updates custom modules via the private repository URL.
  assert.equal(def.repository,native);
@@ -255,4 +259,39 @@ test('news without a TMDB credential returns only explicitly dated prior release
  const base=(await install()).replace('/a/','/n/').replace('/manifest.json','');
  const data=await(await worker.fetch(new Request(base+'/native-catalog/movie/kinora-news?skip=0'),env)).json();
  assert.deepEqual(data.metas.map(x=>[x.id,x.released]),[['tt1111111',day(-2)]]);
+});
+
+test('native external catalogue identity adapter uses exact IDs, rejects missing/conflicting episodes and keeps normal protocol',async()=>{
+ const {env,worker,install,calls}=fixture({searchRows:[]});
+ const native=(await install()).replace('/a/','/n/').replace('manifest.json','module.json');
+ const def=await(await worker.fetch(new Request(native),env)).json();
+ const series=def.api.find(e=>e.type==='stream_search_external'&&e.mediaType==='series');
+ assert.ok(series&&series.name==='search_external');
+ const start=calls.length;
+ for(const suffix of ['?imdb=tt1234567','?imdb=tt1234567&season=1&season_alt=2&episode=2','?id=tt1234567:1:0','?id=tt1234567:1:2&episode=3']){
+   const r=await worker.fetch(new Request(def.baseUrl+'/native-external/series'+suffix),env);
+   assert.equal(r.status,200);assert.deepEqual(await r.json(),{streams:[]});
+ }
+ assert.equal(calls.length,start);
+ const url=def.baseUrl+'/native-external/series?id=tt1234567:1:2&season=1&episode=2';
+ const r=await worker.fetch(new Request(url),env);
+ assert.equal(r.status,200);assert.deepEqual(await r.json(),{streams:[]});
+ assert.ok(calls.slice(start).some(c=>c.u.pathname.includes('/meta/series/tt1234567.json')));
+ const pub=await(await worker.fetch(new Request(origin+'/manifest.json'),env)).json();assert.equal(pub.version,'0.5.2');
+});
+
+test('native external metadata resolution supports TMDB-only movie and exact IMDb episode, rejects a conflicting episode',async()=>{
+ const {env,worker,install,calls}=fixture({tmdb:'metadata-fixture',searchRows:[]});
+ const base=(await install()).replace('/a/','/n/').replace('/manifest.json','');
+ for(const [suffix,metadataPath] of [['movie?imdb=null&tmdb=77','/3/movie/77/external_ids'],['series?imdb=tt7777777','/3/tv/777/external_ids']]){
+   const start=calls.length;
+   const response=await worker.fetch(new Request(base+'/native-external/'+suffix),env);
+   assert.equal(response.status,200);assert.deepEqual(await response.json(),{streams:[]}); // fixture does not supply any playable media
+   assert.ok(calls.slice(start).some(c=>c.u.pathname===metadataPath));
+   assert.ok(calls.slice(start).some(c=>c.u.pathname==='/3/find/tt1234567'));
+ }
+ const start=calls.length;
+ const r=await worker.fetch(new Request(base+'/native-external/series?imdb=tt7777777&season=1&episode=3'),env);
+ assert.equal(r.status,200);assert.deepEqual(await r.json(),{streams:[]});
+ assert.ok(!calls.slice(start).some(c=>c.u.hostname==='fastshare.cz'));
 });

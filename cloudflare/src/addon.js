@@ -64,13 +64,68 @@ function streamletModule(origin,token){
     api.push({type:kind==='movie'?'movie_detail':'series_detail',mediaType:kind,method:'GET',url:'/meta/'+kind+'/{id}.json',response:{mapping:detailMapping}});
     const mapping={id:'id',name:'name',title:'title',size:'sizeBytes',info:'info'};
     api.push({name:'search',type:'stream_search',mediaType:kind,method:'GET',url:'/stream/'+kind+'/{id}.json',response:{itemsKey:'streams',mapping}});
-    if(kind==='movie')api.push({name:'search_external',type:'stream_search_external',mediaType:kind,method:'GET',url:'/stream/movie/{imdbId}.json',response:{itemsKey:'streams',mapping}});
+    if(kind==='movie')api.push({name:'search_external',type:'stream_search_external',mediaType:kind,method:'GET',url:'/native-external/movie?imdb={imdbId}&tmdb={tmdbId}',response:{itemsKey:'streams',mapping}});
+    else api.push({name:'search_external',type:'stream_search_external',mediaType:kind,method:'GET',url:'/native-external/series?imdb={imdbId}&id={id}&show={seriesId}&show_alt={series_id}&season={season}&episode={episode}&season_alt={seasonNumber}&episode_alt={episodeNumber}&season_legacy={season_number}&episode_legacy={episode_number}',response:{itemsKey:'streams',mapping}});
   }
   // The installed Streamlet TV client uses the same episode contract as its official TMDB module.
   const episodeMapping={id:'id',showId:'show_id',seasonNumber:'season_number',episodeNumber:'episode_number',name:'name',overview:'overview',airDate:'air_date',stillPath:'still_path'};
   api.push({type:'series_episodes_detail',mediaType:'series',method:'GET',url:'/native-episodes/{series_id}/{season_number}.json',responseFormat:'json',response:{itemsKey:'episodes',episodeMapping,mapping:episodeMapping}});
   api.push({name:'link',type:'link',method:'GET',url:'/native-link/{id}.json',response:{mapping:{link:'link'}}});
-  return {id:'sk.kinora.native',name:'KINORA',description:'Kinora pre Streamlet. Slovenský a český katalóg, jeden účet FastShare, natívne odkazy a online aktualizácie.',author:'KINORA',version:'1.0.6',repository:baseUrl+'/module.json',website:origin+'/configure',media:['movies','series'],type:['catalogues','details','stream'],responseFormat:'json',contentType:'video',baseUrl,api};
+  return {id:'sk.kinora.native',name:'KINORA',description:'Kinora pre Streamlet. Slovenský a český katalóg, jeden účet FastShare, natívne odkazy a online aktualizácie.',author:'KINORA',version:'1.0.7',repository:baseUrl+'/module.json',website:origin+'/configure',media:['movies','series'],type:['catalogues','details','stream'],responseFormat:'json',contentType:'video',baseUrl,api};
+}
+// Strict identity adapter for external catalogs. Never choose by a partial title
+// or relax provider filters. Absent or contradictory episode identities fail closed.
+async function externalCatalogId(kind,params,credential,fetcher){
+  const value=key=>params.get(key)||'';
+  const imdb=value('imdb');
+  const imdbOk=id=>/^tt\d{1,12}$/.test(id);
+  const numberOk=id=>/^\d{1,10}$/.test(id)&&Number(id)>0;
+  const tmdb=async(path,query={})=>tmdbCatalogJson(path,query,credential,fetcher,AbortSignal.timeout(6000));
+  if(kind==='movie'){
+    if(imdbOk(imdb))return imdb;
+    if(credential&&numberOk(value('tmdb'))){
+      const ids=await tmdb('movie/'+value('tmdb')+'/external_ids');
+      if(imdbOk(ids.imdb_id))return ids.imdb_id;
+    }
+    return null;
+  }
+  const exact=value('id').match(/^(tt\d{1,12}):(\d{1,4}):(\d{1,4})$/);
+  const numbers=(keys,allowZero)=>{
+    const matches=keys.map(value).filter(x=>/^\d{1,4}$/.test(x)).map(Number);
+    if(new Set(matches).size>1||matches.some(x=>x<(allowZero?0:1)))throw Error('conflicting episode');
+    return matches[0];
+  };
+  let season=numbers(['season','season_alt','season_legacy'],true),episode=numbers(['episode','episode_alt','episode_legacy'],false);
+  if(exact){
+    if(Number(exact[3])<1||(season!==undefined&&season!==Number(exact[2]))||(episode!==undefined&&episode!==Number(exact[3])))return null;
+    return exact[1]+':'+Number(exact[2])+':'+Number(exact[3]);
+  }
+  const shows=[value('show'),value('show_alt')].filter(imdbOk);
+  if(new Set(shows).size>1)return null;
+  let parent=shows[0];
+  if(!parent&&imdbOk(imdb)&&season!==undefined&&episode!==undefined){
+    try{
+      const data=await getPrivateMeta('series',imdb,fetcher);
+      if(data.meta.videos?.some(e=>e.season===season&&e.episode===episode))parent=imdb;
+    }catch{}
+  }
+  if(!parent&&credential&&imdbOk(imdb)){
+    const found=await tmdb('find/'+imdb,{external_source:'imdb_id'});
+    const ep=found.tv_episode_results?.length===1?found.tv_episode_results[0]:null;
+    if(ep&&Number.isInteger(ep.show_id)&&Number.isInteger(ep.season_number)&&Number.isInteger(ep.episode_number)&&ep.episode_number>0){
+      if((season!==undefined&&season!==ep.season_number)||(episode!==undefined&&episode!==ep.episode_number))return null;
+      season=ep.season_number;episode=ep.episode_number;
+      const ids=await tmdb('tv/'+ep.show_id+'/external_ids');
+      if(imdbOk(ids.imdb_id))parent=ids.imdb_id;
+    }
+    else if(found.tv_results?.length===1)parent=imdb;
+  }
+  if(!parent&&credential&&season!==undefined&&episode!==undefined){
+    const show=[value('show'),value('show_alt')].find(numberOk);
+    if(show){const ids=await tmdb('tv/'+show+'/external_ids');if(imdbOk(ids.imdb_id))parent=ids.imdb_id;}
+  }
+  if(!parent||season===undefined||episode===undefined)return null;
+  return parent+':'+season+':'+episode;
 }
 function validNativeLink(url,cookie){
   try{const u=new URL(url);return /^https:\/\//.test(url)&&url.length<4096&&!/[|\r\n]/.test(url)&&u.protocol==='https:'&&!u.username&&!u.password&&!u.port&&/^(?:[a-z0-9-]+\.)*fastshare\.(?:cz|cloud)$/i.test(u.hostname)&&/^FASTSHARE=[A-Za-z0-9._~-]{8,512}$/.test(cookie);}catch{return false;}
@@ -103,6 +158,18 @@ export async function handleAddon(request, env, fetcher, h) {
   }
   if (request.method === 'OPTIONS') return new Response(null,{status:204,headers:{'Access-Control-Allow-Origin':'*','Access-Control-Allow-Methods':'GET, HEAD, OPTIONS','Access-Control-Allow-Headers':'Content-Type','Cache-Control':'no-store'}});
   if (url.pathname === '/manifest.json' && ['GET','HEAD'].includes(request.method)) return h.json(addonManifest(false),200,request.method==='HEAD');
+  const externalRoute=url.pathname.match(/^\/n\/([A-Za-z0-9_-]+)\/native-external\/(movie|series)$/);
+  if(externalRoute){
+    if(!['GET','HEAD'].includes(request.method))return h.json({error:'Nepovolená metóda.'},405);
+    const token=externalRoute[1],account=await readAccount(token,env,h);
+    if(!account)return h.json({error:'Konfigurácia neexistuje.'},401);
+    const head=request.method==='HEAD',kind=externalRoute[2];
+    let id;
+    try{id=await externalCatalogId(kind,url.searchParams,account.tmdb||env.TMDB_API_KEY||'',fetcher);}catch{return h.json({streams:[]},200,head);}
+    if(!id)return h.json({streams:[]},200,head);
+    const target=new URL('/n/'+token+'/stream/'+kind+'/'+id+'.json',url.origin);
+    return handleAddon(new Request(target,{method:request.method}),env,fetcher,h);
+  }
   const nativeRoute=url.pathname.match(/^\/n\/([A-Za-z0-9_-]+)\/(module\.json|native-catalog\/(movie|series)\/(kinora-[a-z]+)|native-episodes\/(tt\d{1,12})\/(\d{1,4})\.json|native-link\/([A-Za-z0-9_-]+)\.json)$/);
   if(nativeRoute){
     if(!['GET','HEAD'].includes(request.method))return h.json({error:'Nepovolená metóda.'},405);
