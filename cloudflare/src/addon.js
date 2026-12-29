@@ -60,15 +60,17 @@ function streamletModule(origin,token){
       const genreId=genre.toLowerCase().replace(/[^a-z0-9]+/g,'_');
       api.push({name:prefix+' · '+label,type:'catalogue_'+plural+'_genre_'+genreId,mediaType:kind,method:'GET',url:'/native-catalog/'+kind+'/kinora-top?genre='+encodeURIComponent(label)+'&skip={page(0,50)}',response:{itemsKey:'metas',mapping:catalogMapping}});
     }
-    api.push({type:'search_'+plural,mediaType:kind,method:'GET',url:'/native-catalog/'+kind+'/kinora-search?search={what}&skip={page(0,50)}',response:{itemsKey:'metas',mapping:catalogMapping}});
+    api.push({name:kind==='movie'?'{searchMovies}':'{searchSeries}',type:'search_'+plural,mediaType:kind,method:'GET',url:'/native-catalog/'+kind+'/kinora-search?search={query}&skip={page(0,50)}',response:{itemsKey:'metas',mapping:catalogMapping}});
     api.push({type:kind==='movie'?'movie_detail':'series_detail',mediaType:kind,method:'GET',url:'/meta/'+kind+'/{id}.json',response:{mapping:detailMapping}});
     const mapping={id:'id',name:'name',title:'title',size:'sizeBytes',info:'info'};
     api.push({name:'search',type:'stream_search',mediaType:kind,method:'GET',url:'/stream/'+kind+'/{id}.json',response:{itemsKey:'streams',mapping}});
     if(kind==='movie')api.push({name:'search_external',type:'stream_search_external',mediaType:kind,method:'GET',url:'/stream/movie/{imdbId}.json',response:{itemsKey:'streams',mapping}});
   }
-  api.push({type:'series_episodes_detail',mediaType:'series',method:'GET',url:'/native-episodes/{seriesId}/{seasonNumber}.json',response:{itemsKey:'episodes',mapping:{id:'id',showId:'showId',seasonNumber:'season',episodeNumber:'episode',name:'title',overview:'overview',airDate:'released',stillPath:'thumbnail'}}});
+  // The installed Streamlet TV client uses the same episode contract as its official TMDB module.
+  const episodeMapping={id:'id',showId:'show_id',seasonNumber:'season_number',episodeNumber:'episode_number',name:'name',overview:'overview',airDate:'air_date',stillPath:'still_path'};
+  api.push({type:'series_episodes_detail',mediaType:'series',method:'GET',url:'/native-episodes/{series_id}/{season_number}.json',responseFormat:'json',response:{itemsKey:'episodes',episodeMapping,mapping:episodeMapping}});
   api.push({name:'link',type:'link',method:'GET',url:'/native-link/{id}.json',response:{mapping:{link:'link'}}});
-  return {id:'sk.kinora.native',name:'KINORA',description:'Kinora pre Streamlet. Slovenský a český katalóg, jeden účet FastShare, natívne odkazy a online aktualizácie.',author:'KINORA',version:'1.0.5',repository:baseUrl+'/module.json',website:origin+'/configure',media:['movies','series'],type:['catalogues','details','stream'],responseFormat:'json',contentType:'video',baseUrl,api};
+  return {id:'sk.kinora.native',name:'KINORA',description:'Kinora pre Streamlet. Slovenský a český katalóg, jeden účet FastShare, natívne odkazy a online aktualizácie.',author:'KINORA',version:'1.0.6',repository:baseUrl+'/module.json',website:origin+'/configure',media:['movies','series'],type:['catalogues','details','stream'],responseFormat:'json',contentType:'video',baseUrl,api};
 }
 function validNativeLink(url,cookie){
   try{const u=new URL(url);return /^https:\/\//.test(url)&&url.length<4096&&!/[|\r\n]/.test(url)&&u.protocol==='https:'&&!u.username&&!u.password&&!u.port&&/^(?:[a-z0-9-]+\.)*fastshare\.(?:cz|cloud)$/i.test(u.hostname)&&/^FASTSHARE=[A-Za-z0-9._~-]{8,512}$/.test(cookie);}catch{return false;}
@@ -113,7 +115,7 @@ export async function handleAddon(request, env, fetcher, h) {
       if(nativeRoute[3])return h.json(await getPrivateCatalog(nativeRoute[3],nativeRoute[4],url.searchParams.toString(),fetcher,credential),200,head);
       if(nativeRoute[5]){
         const {meta}=await getPrivateMeta('series',nativeRoute[5],fetcher,credential);
-        return h.json({episodes:(meta.videos||[]).filter(ep=>ep.season===Number(nativeRoute[6])).map(ep=>({...ep,showId:meta.id}))},200,head);
+        return h.json({episodes:(meta.videos||[]).filter(ep=>ep.season===Number(nativeRoute[6])).map(ep=>({...ep,showId:meta.id,show_id:meta.id,season_number:ep.season,episode_number:ep.episode,name:ep.title,air_date:ep.released,still_path:ep.thumbnail}))},200,head);
       }
       if(nativeRoute[7])return h.json({link:await openNativeLink(nativeRoute[7],token,env,h)},200,head);
     }catch{return h.json({error:'Odkaz alebo údaje nie sú dostupné. Znovu otvor titul.'},502,head);}

@@ -177,7 +177,7 @@ test('native Streamlet module uses one private configuration, catalogue, exact s
  ]});
  const manifest=await install();const native=manifest.replace('/a/','/n/').replace('manifest.json','module.json');
  const def=await(await worker.fetch(new Request(native),env)).json();assert.deepEqual(def.type,['catalogues','details','stream']);
- assert.equal(def.version,'1.0.5');
+ assert.equal(def.version,'1.0.6');
  assert.match(def.description,/online aktualizácie/);
  // Streamlet updates custom modules via the private repository URL.
  assert.equal(def.repository,native);
@@ -214,7 +214,21 @@ test('native Streamlet module uses one private configuration, catalogue, exact s
  const other=(await install()).replace('/a/','/n/').replace('/manifest.json','');
  assert.equal((await worker.fetch(new Request(other+'/native-link/'+result.streams[0].id+'.json'),env)).status,502);
  assert.equal((await worker.fetch(new Request(def.baseUrl+'/native-link/forged.json'),env)).status,502);
- const eps=await(await worker.fetch(new Request(def.baseUrl+'/native-episodes/tt1234567/1.json'),env)).json();
+ const episodeEndpoint=def.api.find(e=>e.type==='series_episodes_detail');
+ const epUrl=episodeEndpoint.url.replace('{series_id}','tt1234567').replace('{season_number}','1');
+ assert.equal(epUrl,'/native-episodes/tt1234567/1.json');
+ const eps=await(await worker.fetch(new Request(def.baseUrl+epUrl),env)).json();
+ const mapped=eps.episodes.map(row=>Object.fromEntries(Object.entries(episodeEndpoint.response.episodeMapping).map(([out,src])=>[out,row[src]])));
+ assert.deepEqual(mapped.map(e=>[e.id,e.showId,e.seasonNumber,e.episodeNumber,e.name]),[['tt1234567:1:2','tt1234567',1,2,'Testovacia epizóda'],['tt1234567:1:3','tt1234567',1,3,'Testovacia epizóda']]);
+ for(const kind of ['movie','series']){
+   const search=def.api.find(e=>e.type===(kind==='movie'?'search_movies':'search_series'));
+   assert.ok(search.name);
+   const requestUrl=search.url.replace('{query}',encodeURIComponent('Testovací príbeh')).replace('{page(0,50)}','0');
+   const result=await worker.fetch(new Request(def.baseUrl+requestUrl),env);
+   assert.equal(result.status,200);
+   assert.equal((await result.json()).metas[0].id,'tt1234567');
+   assert.match(calls.at(-1).u.pathname,/search=Testovac/);
+ }
  assert.deepEqual(eps.episodes.map(e=>e.id),['tt1234567:1:2','tt1234567:1:3']);
  const normal=await(await worker.fetch(new Request(manifest.replace('manifest.json','stream/movie/tt1234567.json')),env)).json();
  assert.equal(normal.streams[0].url,'https://cdn.fastshare.cz/big.mkv');
