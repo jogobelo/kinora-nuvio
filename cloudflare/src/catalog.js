@@ -163,7 +163,86 @@ async function localizeRows(rows,credential,fetcher){
   }));
   return result;
 }
+// Recent releases are intentionally not a FastShare-upload feed. Use actual
+// premiere dates, not the current-year popularity list; exclude future dates.
+const recentCatalogCache=new Map();
+const recentPageSize=20;
+function recentDate(value){
+  if(typeof value!=='string')return '';
+  const date=value.slice(0,10);
+  return /^\d{4}-\d{2}-\d{2}$/.test(date)&&Number.isFinite(Date.parse(date))&&new Date(date).toISOString().slice(0,10)===date?date:'';
+}
+function recentSkip(encoded){
+  const params=new URLSearchParams(encoded);
+  if([...params].some(([k])=>k!=='skip')||params.getAll('skip').length>1)throw Error('new releases filter');
+  const skip=params.get('skip')??'0';
+  if(!/^\d{1,5}$/.test(skip)||Number(skip)>5000)throw Error('skip');
+  return Number(skip);
+}
+function recentImage(path,size){return typeof path==='string'&&/^\/[A-Za-z0-9._-]+$/.test(path)?'https://image.tmdb.org/t/p/'+size+path:undefined;}
+async function recentFromTmdb(type,credential,fetcher,today,from){
+  const media=type==='movie'?'movie':'tv',dateField=type==='movie'?'release_date':'first_air_date';
+  const filter=type==='movie'?'primary_release_date':'first_air_date';
+  const signal=AbortSignal.timeout(9000);
+  const params={language:'en-US',include_adult:'false',sort_by:filter+'.desc',[filter+'.gte']:from,[filter+'.lte']:today,'vote_count.gte':'3'};
+  const first=await tmdbCatalogJson('discover/'+media,{...params,page:'1'},credential,fetcher,signal);
+  const pageCount=Math.min(3,Math.max(1,Number(first.total_pages)||1));
+  const pages=[first,...await Promise.all(Array.from({length:pageCount-1},(_,i)=>tmdbCatalogJson('discover/'+media,{...params,page:String(i+2)},credential,fetcher,signal)))];
+  if(pages.some(x=>!Array.isArray(x.results)||x.results.length>20))throw Error('new releases format');
+  const candidates=[...new Map(pages.flatMap(x=>x.results).filter(x=>Number.isSafeInteger(x?.id)&&x.id>0&&x.adult!==true&&recentDate(x[dateField])>=from&&recentDate(x[dateField])<=today).map(x=>[x.id,x])).values()];
+  const result=[]; let index=0;
+  await Promise.all(Array.from({length:Math.min(10,candidates.length)},async()=>{
+    while(index<candidates.length&&!signal.aborted){
+      const row=candidates[index++];
+      try{
+        const detail=await tmdbCatalogJson(media+'/'+row.id,{language:'en-US',append_to_response:'external_ids,translations'},credential,fetcher,signal);
+        const imdb=detail.external_ids?.imdb_id||detail.imdb_id;
+        const released=recentDate(detail[dateField]||row[dateField]);
+        if(!/^tt\d{1,12}$/.test(imdb)||detail.id!==row.id||detail.adult===true||released<from||released>today)continue;
+        const translations=Array.isArray(detail.translations?.translations)?detail.translations.translations:[];
+        const name=preferredTranslation(translations,type==='movie'?'title':'name',250)||cleanText(detail.title||detail.name||row.title||row.name,250);
+        if(!name)continue;
+        const description=preferredTranslation(translations,'overview',2500)||cleanText(detail.overview||row.overview,2500);
+        const poster=recentImage(detail.poster_path||row.poster_path,'w500');
+        const background=recentImage(detail.backdrop_path||row.backdrop_path,'w1280');
+        const item=metaPreview({id:imdb,type,name,description,releaseInfo:released.slice(0,4),poster,background,genres:Array.isArray(detail.genres)?detail.genres.map(g=>g.name):[]},type);
+        if(item)result.push({...item,released});
+      }catch{/* skip an unverified IMDb match; never fabricate identifiers */}
+    }
+  }));
+  if(candidates.length&&!result.length)throw Error('recent releases unavailable');
+  return result;
+}
+async function recentFromCinemeta(type,fetcher,today,from){
+  // Without a TMDB credential, use a strict dated subset of the two newest
+  // year lists; never pretend that a bare year is an actual premiere date.
+  const years=[today.slice(0,4),String(Number(today.slice(0,4))-1)];
+  const pages=await Promise.all(years.flatMap(year=>[0,50].map(skip=>cinemetaJson('catalog/'+type+'/year/genre='+year+(skip?'&skip='+skip:'')+'.json',fetcher))));
+  const result=[];
+  for(const page of pages){
+    if(!Array.isArray(page.metas)||page.metas.length>250)throw Error('new releases format');
+    for(const row of page.metas){const released=recentDate(row.released||row.releaseDate);if(!released||released<from||released>today)continue;const item=metaPreview(row,type);if(item)result.push({...item,released});}
+  }
+  return result;
+}
+async function getRecentCatalog(type,encoded,fetcher,credential){
+  if(!['movie','series'].includes(type))throw Error('catalog');
+  const skip=recentSkip(encoded);
+  const today=new Date().toISOString().slice(0,10),from=new Date(Date.now()-180*86400000).toISOString().slice(0,10);
+  const key=type+':'+today+':'+(credential?'tmdb':'cinemeta');
+  let cache=recentCatalogCache.get(key);
+  if(!cache||cache.expires<Date.now()){
+    const rows=credential?await recentFromTmdb(type,credential,fetcher,today,from):await recentFromCinemeta(type,fetcher,today,from);
+    const seen=new Set();
+    const unique=rows.sort((a,b)=>b.released.localeCompare(a.released)||a.id.localeCompare(b.id)).filter(x=>{if(seen.has(x.id))return false;seen.add(x.id);return true;});
+    cache={rows:unique,expires:Date.now()+15*60*1000};
+    if(recentCatalogCache.size>=8)recentCatalogCache.delete(recentCatalogCache.keys().next().value);
+    recentCatalogCache.set(key,cache);
+  }
+  return {metas:cache.rows.slice(skip,skip+recentPageSize)};
+}
 async function getPrivateCatalog(type,id,encoded,fetcher,credential='') {
+  if(id==='kinora-news')return getRecentCatalog(type,encoded,fetcher,credential);
   const path=catalogParams(type,id,encoded);
   if(!path)return {metas:[]};
   const data=await cinemetaJson(path,fetcher);

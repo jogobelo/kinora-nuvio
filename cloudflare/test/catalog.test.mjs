@@ -7,9 +7,10 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 
 const origin='https://kinora.example';
+const day=delta=>new Date(Date.now()+delta*86400000).toISOString().slice(0,10);
 const row=(type='movie',id='tt1234567')=>({type,id,name:'Testovací príbeh',releaseInfo:'2026',poster:'https://images.example/poster.jpg',background:'https://images.example/back.jpg',description:'Synthetic fixture',secret:'must-not-expose'});
 const episode={id:'tt1234567:1:2',season:1,episode:2,title:'Testovacia epizóda'};
-function fixture({auto=true,minimum='all',catalogFail=false,badRedirect=false,searchRows,tmdb='',translationFails=false}={}){
+function fixture({auto=true,minimum='all',catalogFail=false,badRedirect=false,searchRows,tmdb='',translationFails=false,recentFixture=false}={}){
  const records=new Map(),calls=[];
  const env={KINORA_SECRET:Buffer.alloc(32,42).toString('base64url'),SESSIONS:{get:async k=>records.get(k),put:async(k,v)=>records.set(k,v)}};
  const fetcher=async(raw,opts={})=>{
@@ -21,6 +22,7 @@ function fixture({auto=true,minimum='all',catalogFail=false,badRedirect=false,se
    if(u.hostname==='cinemeta-catalogs.strem.io'){
      if(catalogFail)return new Response('fail',{status:503});
      const type=u.pathname.includes('/series/')?'series':'movie';
+     if(recentFixture&&u.pathname.includes('/year/'))return Response.json({metas:[{...row(type,'tt1111111'),released:day(-2)},{...row(type,'tt1111112'),released:day(2)},row(type,'tt1111113')]});
      return Response.json({metas:[row(type),{...row(type,'tt1234568'),adult:true},{...row(type,'tt1234569'),poster:'javascript:bad()'}]});
    }
    if(u.hostname==='v3-cinemeta.strem.io'&&u.pathname.startsWith('/meta/')){
@@ -30,6 +32,17 @@ function fixture({auto=true,minimum='all',catalogFail=false,badRedirect=false,se
    if(u.hostname==='api.themoviedb.org'){
      assert.equal(opts.headers.Authorization,'Bearer '+tmdb);assert.equal(opts.redirect,'error');
      if(translationFails)return new Response('fail',{status:503});
+     if(recentFixture&&u.pathname.startsWith('/3/discover/')){
+       const type=u.pathname.endsWith('/movie')?'movie':'tv',dateField=type==='movie'?'release_date':'first_air_date';
+       const filter=type==='movie'?'primary_release_date':'first_air_date';
+       assert.equal(u.searchParams.get(filter+'.lte'),day(0));assert.equal(u.searchParams.get('sort_by'),filter+'.desc');
+       return Response.json({total_pages:1,results:[{id:101,[dateField]:day(-4)},{id:102,[dateField]:day(-1)},{id:103,[dateField]:day(2)},{id:104,[dateField]:day(-2)}]});
+     }
+     if(recentFixture&&u.searchParams.get('append_to_response')==='external_ids,translations'){
+       const type=u.pathname.includes('/movie/')?'movie':'tv',id=Number(u.pathname.split('/').at(-1));
+       assert.notEqual(id,103);const dateField=type==='movie'?'release_date':'first_air_date';
+       return Response.json({id,[dateField]:id===101?day(-4):day(-1),title:'English film',name:'English series',external_ids:{imdb_id:id===104?null:'tt'+(type==='movie'?1000000+id:2000000+id)},translations:{translations:[{iso_639_1:'sk',iso_3166_1:'SK',data:{title:'Slovenský film '+id,name:'Slovenský seriál '+id,overview:'Opis'}}]},poster_path:'/poster.jpg',genres:[{name:'Drama'}]});
+     }
      if(u.pathname.startsWith('/3/find/'))return Response.json({movie_results:[{id:u.pathname.endsWith('9')?9:7,title:'English base',overview:'English plot'}],tv_results:[{id:7,name:'English series'}]});
      return Response.json({translations:u.pathname.includes('/9/')?[{iso_639_1:'cs',iso_3166_1:'CZ',data:{title:'Český názov'}},{iso_639_1:'en',iso_3166_1:'US',data:{title:'English'}}]:[{iso_639_1:'en',iso_3166_1:'US',data:{title:'English'}},{iso_639_1:'sk',iso_3166_1:'SK',data:{title:'Slovenský názov',overview:'Slovenský opis'}},{iso_639_1:'cs',iso_3166_1:'CZ',data:{title:'Český názov'}}]});
    }
@@ -164,7 +177,7 @@ test('native Streamlet module uses one private configuration, catalogue, exact s
  ]});
  const manifest=await install();const native=manifest.replace('/a/','/n/').replace('manifest.json','module.json');
  const def=await(await worker.fetch(new Request(native),env)).json();assert.deepEqual(def.type,['catalogues','details','stream']);
- assert.equal(def.version,'1.0.4');
+ assert.equal(def.version,'1.0.5');
  assert.match(def.description,/online aktualizácie/);
  // Streamlet updates custom modules via the private repository URL.
  assert.equal(def.repository,native);
@@ -181,7 +194,7 @@ test('native Streamlet module uses one private configuration, catalogue, exact s
  const shelves=def.api.filter(e=>e.type.startsWith('catalogue_'));
  assert.equal(shelves.length,new Set(shelves.map(e=>e.type)).size);
  assert.equal(shelves.length,new Set(shelves.map(e=>e.name)).size);
- assert.deepEqual(shelves.filter(e=>e.isHome).map(e=>e.type),['catalogue_movies_top','catalogue_series_top']);
+ assert.deepEqual(shelves.filter(e=>e.isHome).map(e=>e.type),['catalogue_movies_top','catalogue_movies_news','catalogue_series_top','catalogue_series_news']);
  for(const [type,expected] of [['catalogue_movies_genre_western','/catalog/movie/top/genre=Western.json'],['catalogue_movies_genre_comedy','/catalog/movie/top/genre=Comedy.json'],['catalogue_series_genre_game_show','/catalog/series/top/genre=Game-Show.json'],['catalogue_movies_top','/catalog/movie/top.json']]){
    const endpoint=shelves.find(e=>e.type===type);assert.ok(endpoint,type);
    const response=await worker.fetch(new Request(def.baseUrl+endpoint.url.replace('{page(0,50)}','0')),env);
@@ -205,4 +218,27 @@ test('native Streamlet module uses one private configuration, catalogue, exact s
  assert.deepEqual(eps.episodes.map(e=>e.id),['tt1234567:1:2','tt1234567:1:3']);
  const normal=await(await worker.fetch(new Request(manifest.replace('manifest.json','stream/movie/tt1234567.json')),env)).json();
  assert.equal(normal.streams[0].url,'https://cdn.fastshare.cz/big.mkv');
+});
+
+test('native Novinky uses real premiere dates, separate film/series IDs, excludes future and missing IMDb ids',async()=>{
+ const {worker,env,install,calls}=fixture({tmdb:'news-fixture',recentFixture:true});
+ const native=(await install()).replace('/a/','/n/').replace('manifest.json','module.json');
+ const def=await(await worker.fetch(new Request(native),env)).json();
+ for(const [kind,plural,prefix] of [['movie','movies',1000000],['series','series',2000000]]){
+   const endpoint=def.api.find(e=>e.type==='catalogue_'+plural+'_news');assert.ok(endpoint);assert.equal(endpoint.isHome,true);
+   assert.equal(endpoint.mediaType,kind);assert.equal(endpoint.response.mapping.releaseDate,'released');
+   const route=def.baseUrl+endpoint.url.replace('{page(0,20)}','0');
+   const response=await worker.fetch(new Request(route),env);assert.equal(response.status,200);const data=await response.json();
+   assert.deepEqual(data.metas.map(x=>[x.id,x.released]),[['tt'+(prefix+102),day(-1)],['tt'+(prefix+101),day(-4)]]);
+   assert.ok(data.metas.every(x=>x.name.startsWith(kind==='movie'?'Slovenský film':'Slovenský seriál')&&x.releaseInfo===x.released.slice(0,4)));
+   assert.ok(!JSON.stringify(data).includes('news-fixture'));
+   const more=await(await worker.fetch(new Request(route.replace('skip=0','skip=20')),env)).json();assert.deepEqual(more.metas,[]);
+ }
+ const bad=await worker.fetch(new Request(def.baseUrl+'/native-catalog/movie/kinora-news?skip=-1'),env);assert.equal(bad.status,502);
+});
+test('news without a TMDB credential returns only explicitly dated prior releases, never a bare year or upcoming entry',async()=>{
+ const {worker,env,install}=fixture({recentFixture:true});
+ const base=(await install()).replace('/a/','/n/').replace('/manifest.json','');
+ const data=await(await worker.fetch(new Request(base+'/native-catalog/movie/kinora-news?skip=0'),env)).json();
+ assert.deepEqual(data.metas.map(x=>[x.id,x.released]),[['tt1111111',day(-2)]]);
 });
