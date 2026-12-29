@@ -181,7 +181,7 @@ test('native Streamlet module uses one private configuration, catalogue, exact s
  ]});
  const manifest=await install();const native=manifest.replace('/a/','/n/').replace('manifest.json','module.json');
  const def=await(await worker.fetch(new Request(native),env)).json();assert.deepEqual(def.type,['catalogues','details','stream']);
- assert.equal(def.version,'1.0.7');
+ assert.equal(def.version,'1.0.8');
  assert.match(def.description,/online aktualizácie/);
  // Streamlet updates custom modules via the private repository URL.
  assert.equal(def.repository,native);
@@ -204,7 +204,7 @@ test('native Streamlet module uses one private configuration, catalogue, exact s
    const response=await worker.fetch(new Request(def.baseUrl+endpoint.url.replace('{page(0,50)}','0')),env);
    assert.equal(response.status,200);assert.equal(calls.at(-1).u.pathname,expected);
  }
- assert.deepEqual(def.api.filter(e=>e.type==='stream_search').map(e=>[e.name,e.mediaType,e.url]),[['search','movie','/stream/movie/{id}.json'],['search','series','/stream/series/{id}.json']]);
+ assert.deepEqual(def.api.filter(e=>e.type==='stream_search').map(e=>[e.name,e.mediaType,e.url]),[['search','movie','/stream/movie/{id}.json'],['search','series','/stream/series/{id}:{seasonNumber}:{episodeNumber}.json']]);
  assert.ok(def.api.some(e=>e.type==='stream_search_external'&&e.name==='search_external'&&e.mediaType==='movie'));
  assert.ok(def.api.some(e=>e.type==='link'&&e.name==='link'&&e.url==='/native-link/{id}.json'));
  assert.ok(!JSON.stringify(def).includes('fake-password'));assert.equal(def.auth,undefined);
@@ -294,4 +294,18 @@ test('native external metadata resolution supports TMDB-only movie and exact IMD
  const r=await worker.fetch(new Request(base+'/native-external/series?imdb=tt7777777&season=1&episode=3'),env);
  assert.equal(r.status,200);assert.deepEqual(await r.json(),{streams:[]});
  assert.ok(!calls.slice(start).some(c=>c.u.hostname==='fastshare.cz'));
+});
+
+test('native Streamlet TV provides the series ID and episode numbers separately',async()=>{
+ const {env,worker,install,calls}=fixture({searchRows:[]});
+ const base=(await install()).replace('/a/','/n/').replace('/manifest.json','');
+ const def=await(await worker.fetch(new Request(base+'/module.json'),env)).json();
+ const route=def.api.find(e=>e.type==='stream_search'&&e.mediaType==='series');
+ // Observed on an isolated Philips TV using a fictional title: id=show, seasonNumber=1, episodeNumber=2.
+ const path=route.url.replace('{id}','tt1234567').replace('{seasonNumber}','1').replace('{episodeNumber}','2');
+ assert.equal(path,'/stream/series/tt1234567:1:2.json');
+ const r=await worker.fetch(new Request(base+path),env);
+ assert.equal(r.status,200);assert.deepEqual(await r.json(),{streams:[]});
+ assert.ok(calls.some(c=>c.u.hostname==='fastshare.cz'&&c.u.searchParams.get('process')==='search'&&c.u.searchParams.get('term').endsWith('S01E02')));
+ assert.equal((await worker.fetch(new Request(base+'/stream/series/tt1234567.json'),env)).status,400);
 });

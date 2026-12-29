@@ -63,7 +63,7 @@ function streamletModule(origin,token){
     api.push({name:kind==='movie'?'{searchMovies}':'{searchSeries}',type:'search_'+plural,mediaType:kind,method:'GET',url:'/native-catalog/'+kind+'/kinora-search?search={query}&skip={page(0,50)}',response:{itemsKey:'metas',mapping:catalogMapping}});
     api.push({type:kind==='movie'?'movie_detail':'series_detail',mediaType:kind,method:'GET',url:'/meta/'+kind+'/{id}.json',response:{mapping:detailMapping}});
     const mapping={id:'id',name:'name',title:'title',size:'sizeBytes',info:'info'};
-    api.push({name:'search',type:'stream_search',mediaType:kind,method:'GET',url:'/stream/'+kind+'/{id}.json',response:{itemsKey:'streams',mapping}});
+    api.push({name:'search',type:'stream_search',mediaType:kind,method:'GET',url:kind==='series'?'/stream/series/{id}:{seasonNumber}:{episodeNumber}.json':'/stream/movie/{id}.json',response:{itemsKey:'streams',mapping}});
     if(kind==='movie')api.push({name:'search_external',type:'stream_search_external',mediaType:kind,method:'GET',url:'/native-external/movie?imdb={imdbId}&tmdb={tmdbId}',response:{itemsKey:'streams',mapping}});
     else api.push({name:'search_external',type:'stream_search_external',mediaType:kind,method:'GET',url:'/native-external/series?imdb={imdbId}&id={id}&show={seriesId}&show_alt={series_id}&season={season}&episode={episode}&season_alt={seasonNumber}&episode_alt={episodeNumber}&season_legacy={season_number}&episode_legacy={episode_number}',response:{itemsKey:'streams',mapping}});
   }
@@ -71,7 +71,7 @@ function streamletModule(origin,token){
   const episodeMapping={id:'id',showId:'show_id',seasonNumber:'season_number',episodeNumber:'episode_number',name:'name',overview:'overview',airDate:'air_date',stillPath:'still_path'};
   api.push({type:'series_episodes_detail',mediaType:'series',method:'GET',url:'/native-episodes/{series_id}/{season_number}.json',responseFormat:'json',response:{itemsKey:'episodes',episodeMapping,mapping:episodeMapping}});
   api.push({name:'link',type:'link',method:'GET',url:'/native-link/{id}.json',response:{mapping:{link:'link'}}});
-  return {id:'sk.kinora.native',name:'KINORA',description:'Kinora pre Streamlet. Slovenský a český katalóg, jeden účet FastShare, natívne odkazy a online aktualizácie.',author:'KINORA',version:'1.0.7',repository:baseUrl+'/module.json',website:origin+'/configure',media:['movies','series'],type:['catalogues','details','stream'],responseFormat:'json',contentType:'video',baseUrl,api};
+  return {id:'sk.kinora.native',name:'KINORA',description:'Kinora pre Streamlet. Slovenský a český katalóg, jeden účet FastShare, natívne odkazy a online aktualizácie.',author:'KINORA',version:'1.0.8',repository:baseUrl+'/module.json',website:origin+'/configure',media:['movies','series'],type:['catalogues','details','stream'],responseFormat:'json',contentType:'video',baseUrl,api};
 }
 // Strict identity adapter for external catalogs. Never choose by a partial title
 // or relax provider filters. Absent or contradictory episode identities fail closed.
